@@ -1,22 +1,18 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import sharp from "sharp";
 import * as fs from "fs";
 import * as path from "path";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { sleep } from "teleproto/Helpers";
 import { safeGetMessages } from "@utils/safeGetMessages";
 
-// 必需工具函数
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
+// 必需工具函数
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -98,7 +94,7 @@ class PicToStickerPlugin extends Plugin {
 
   private async loadConfig() {
     try {
-      const db = await JSONFilePreset<PicToStickerConfig>(this.configPath, this.config);
+      const db = await openStore<PicToStickerConfig>(this.configPath, this.config);
       this.config = db.data;
     } catch (error) {
       console.error("[pic_to_sticker] 加载配置失败:", error);
@@ -107,7 +103,7 @@ class PicToStickerPlugin extends Plugin {
 
   private async saveConfig() {
     try {
-      const db = await JSONFilePreset<PicToStickerConfig>(this.configPath, this.config);
+      const db = await openStore<PicToStickerConfig>(this.configPath, this.config);
       db.data = this.config;
       await db.write();
     } catch (error) {
@@ -397,6 +393,7 @@ class PicToStickerPlugin extends Plugin {
       // 检查是否有图片
       if (!targetMsg.media || !(targetMsg.media instanceof Api.MessageMediaPhoto)) {
         await msg.edit({
+          text: `❌ <b>请回复包含图片的消息</b>\n\n使用方法：\n1. 回复包含图片的消息\n2. 发送 <code>${mainPrefix}pts</code> 或 <code>${mainPrefix}pts [表情]</code>`,
           parseMode: "html"
         });
         return;
@@ -583,6 +580,89 @@ class PicToStickerPlugin extends Plugin {
       return null;
     }
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "pic_to_sticker",
+    title: "pic_to_sticker",
+    description: "图片转贴纸配置",
+    category: "插件配置",
+    icon: "🖼️",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "defaultEmoji",
+            "label": "默认表情",
+            "type": "string",
+            "default": "🤔",
+            "description": "贴纸默认使用的表情"
+      },
+      {
+            "key": "quality",
+            "label": "质量",
+            "type": "number",
+            "min": 1,
+            "max": 100,
+            "default": 80,
+            "description": "图片质量，值越高画质越好"
+      },
+      {
+            "key": "format",
+            "label": "格式",
+            "type": "select",
+            "options": [
+                  {
+                        "value": "webp",
+                        "label": "WebP"
+                  },
+                  {
+                        "value": "png",
+                        "label": "PNG"
+                  }
+            ],
+            "description": "贴纸输出格式"
+      },
+      {
+            "key": "size",
+            "label": "尺寸",
+            "type": "number",
+            "min": 100,
+            "max": 512,
+            "default": 512,
+            "description": "贴纸边长（像素）"
+      },
+      {
+            "key": "background",
+            "label": "背景色",
+            "type": "string",
+            "default": "#00000000",
+            "description": "背景颜色，格式 #RRGGBBAA，透明=#00000000"
+      },
+      {
+            "key": "autoDelete",
+            "label": "自动删除原图",
+            "type": "boolean",
+            "description": "转换后自动删除原始图片"
+      },
+      {
+            "key": "compressionLevel",
+            "label": "压缩级别",
+            "type": "number",
+            "min": 0,
+            "max": 9,
+            "default": 6,
+            "description": "PNG 压缩级别，0=无压缩，9=最大压缩"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<PicToStickerConfig>(path.join(createDirectoryInAssets("pic_to_sticker"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<PicToStickerConfig>(path.join(createDirectoryInAssets("pic_to_sticker"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new PicToStickerPlugin();

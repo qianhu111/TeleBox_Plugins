@@ -1,16 +1,18 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import * as fs from "fs/promises";
 import * as path from "path";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import { promisify } from "util";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -18,19 +20,29 @@ const pluginName = "openlist";
 const commandName = `${mainPrefix}${pluginName}`;
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const GH_BASE_DOWNLOAD = "https://github.com/OpenListTeam/OpenList/releases/latest/download";
-
-const htmlEscape = (text: unknown): string =>
-  String(text ?? "").replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#x27;",
-  }[m] || m));
 
 const codeTag = (text: unknown): string => `<code>${htmlEscape(text)}</code>`;
 const preTag = (text: unknown): string => `<pre>${htmlEscape(text)}</pre>`;
+
+/**
+ * 将 Telegram 提供的文件名压缩为一个安全路径段。
+ * 先统一 Windows/Unix 分隔符再取 basename，并拒绝特殊点目录。
+ */
+function sanitizeMediaFileName(input: unknown): string {
+  const normalized = String(input ?? "")
+    .replace(/\\/g, "/")
+    .replace(/[\u0000-\u001f\u007f]/g, "");
+  const base = path.posix.basename(normalized).trim().replace(/[. ]+$/g, "");
+  const extension = path.posix.extname(base).slice(0, 32);
+  const stem = path.posix.basename(base, extension).trim();
+  if (!stem || stem === "." || stem === "..") {
+    return `file_${Date.now()}${extension}`;
+  }
+  const maxStemLength = Math.max(1, 255 - extension.length);
+  return `${stem.slice(0, maxStemLength)}${extension}`;
+}
 
 const helpText = `⚙️ <b>OpenList 管理插件</b>
 
@@ -187,8 +199,12 @@ class OpenListPlugin extends Plugin {
         return;
       }
 
-      let installBase = dirArg && dirArg.trim() ? dirArg.trim() : "/opt/openlist";
-      const installPath = this.normalizeInstallPath(installBase);
+      const sanitized = this.sanitizeInstallPath(dirArg);
+      if (!sanitized.ok) {
+        await msg.edit({ text: `⚠️ ${sanitized.reason}`, parseMode: "html" });
+        return;
+      }
+      const installPath = sanitized.path;
 
       if (await this.fileExists(`${installPath}/openlist`)) {
         await msg.edit({ text: `检测到已安装于：${codeTag(installPath)}\n请使用：${codeTag(`${commandName} update`)}`, parseMode: "html" });
@@ -380,17 +396,23 @@ class OpenListPlugin extends Plugin {
       let targetBackupDir = "";
 
       if (backupName) {
-        targetBackupDir = `${backupBaseDir}/${backupName}`;
+        const safeBackupName = this.sanitizeBackupName(backupName);
+        if (!safeBackupName) {
+          await msg.edit({ text: "无效的备份名：仅允许备份目录名本身（字母、数字、点、下划线、短横线），不允许路径分隔符或 .." });
+          return;
+        }
+        targetBackupDir = path.join(backupBaseDir, safeBackupName);
       } else {
         const { stdout: latestOut } = await execAsync(
           `bash -lc 'ls -t "${backupBaseDir}" 2>/dev/null | head -n1'`
         );
         const latest = (latestOut || "").trim();
-        if (!latest) {
+        const safeLatest = this.sanitizeBackupName(latest);
+        if (!safeLatest) {
           await msg.edit({ text: `未找到任何备份于：${codeTag(backupBaseDir)}`, parseMode: "html" });
           return;
         }
-        targetBackupDir = `${backupBaseDir}/${latest}`;
+        targetBackupDir = path.join(backupBaseDir, safeLatest);
       }
 
       if (!(await this.dirExists(`${targetBackupDir}/data`))) {
@@ -419,7 +441,8 @@ class OpenListPlugin extends Plugin {
 
       const sub = adminArgs[0] || "";
       const arg = adminArgs[1] || "";
-      let cmd = "";
+      let commandArgs: string[] = [];
+      let displayCommand = "";
 
       // 记录需要更新的凭证
       let newUser = "";
@@ -431,7 +454,8 @@ class OpenListPlugin extends Plugin {
             await msg.edit({ text: "用法: admin setuser [新用户名]" });
             return;
           }
-          cmd = `admin setuser "${arg}"`;
+          commandArgs = ["admin", "setuser", arg];
+          displayCommand = `admin setuser ${arg}`;
           newUser = arg;
           break;
         case "setpass":
@@ -439,21 +463,21 @@ class OpenListPlugin extends Plugin {
             await msg.edit({ text: "用法: admin setpass [新密码]" });
             return;
           }
-          cmd = `admin set "${arg}"`; // 原脚本中使用 'set' 而非 'setpass'
+          commandArgs = ["admin", "set", arg]; // 原脚本中使用 'set' 而非 'setpass'
+          displayCommand = "admin set <新密码>";
           newPass = arg;
           break;
         case "random":
-          cmd = "admin random";
+          commandArgs = ["admin", "random"];
+          displayCommand = "admin random";
           break;
         default:
           await msg.edit({ text: helpText, parseMode: "html" });
           return;
       }
 
-      await msg.edit({ text: `正在执行: ${cmd}` });
-      const { stdout } = await execAsync(
-        `bash -lc 'cd "${installPath}" && ./openlist ${cmd} 2>&1'`
-      );
+      await msg.edit({ text: `正在执行: ${displayCommand}` });
+      const stdout = await this.runOpenListCommand(installPath, commandArgs);
 
       // 如果是 random，解析输出
       if (sub === "random") {
@@ -510,9 +534,8 @@ class OpenListPlugin extends Plugin {
 
   private async getDb() {
     const dbPath = path.join(createDirectoryInAssets("openlist"), "credentials.json");
-    return await JSONFilePreset(dbPath, { username: "", password: "", defaultPath: "" });
+    return await openStore(dbPath, { username: "", password: "", defaultPath: "" });
   }
-
 
   private async handleSetPort(msg: Api.Message, port?: string) {
     try {
@@ -571,7 +594,7 @@ class OpenListPlugin extends Plugin {
         );
 
         if (fileNameAttr) {
-          fileName = fileNameAttr.fileName;
+          fileName = sanitizeMediaFileName(fileNameAttr.fileName);
         } else {
           // 根据 mimeType 推断后缀
           let ext = "";
@@ -596,6 +619,10 @@ class OpenListPlugin extends Plugin {
         // 其他媒体类型，暂时命名为 media_xxx
         fileName = `media_${Date.now()}`;
       }
+
+      // DocumentAttributeFilename 由发送者控制，必须压成单个安全路径段，
+      // 避免 `../` 或绝对路径逃逸 /root/Openlist 或改变 OpenList 目标目录。
+      fileName = sanitizeMediaFileName(fileName);
 
       await msg.edit({ text: `正在下载: ${htmlEscape(fileName)}`, parseMode: "html" });
 
@@ -816,10 +843,68 @@ class OpenListPlugin extends Plugin {
     return map[nodeArch] || null;
   }
 
+  private async runOpenListCommand(installPath: string, args: string[]): Promise<string> {
+    const executable = path.join(installPath, "openlist");
+    try {
+      const { stdout, stderr } = await execFileAsync(executable, args, {
+        cwd: installPath,
+        encoding: "utf-8",
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      });
+      return `${String(stdout || "")}${String(stderr || "")}`;
+    } catch (error: unknown) {
+      const execError = error as { stdout?: unknown; stderr?: unknown };
+      const output = `${String(execError.stdout || "")}${String(execError.stderr || "")}`.trim();
+      throw new Error(output || "OpenList 命令执行失败");
+    }
+  }
+
   private normalizeInstallPath(input: string): string {
     let p = input.replace(/\/+$/, "");
     if (!p.endsWith("/openlist")) p = `${p}/openlist`;
     return p;
+  }
+
+  /**
+   * 校验并归一化用户传入的安装目录。
+   * 安装目录会被直接拼接进双引号包裹的 shell 字符串中执行，
+   * 若不过滤会导致命令注入（如传入 `"; rm -rf / #` 或包含 `"` `` `$` `\` 等字符）。
+   * 仅允许绝对路径、白名单字符（字母/数字/./-/_），且不允许 `..` 路径穿越。
+   */
+  private sanitizeInstallPath(input: string | undefined): { ok: true; path: string } | { ok: false; reason: string } {
+    if (!input || !input.trim()) {
+      return { ok: true, path: "/opt/openlist" };
+    }
+    const raw = input.trim();
+    if (!raw.startsWith("/")) {
+      return { ok: false, reason: "安装目录必须是绝对路径（以 / 开头）" };
+    }
+    if (!/^[A-Za-z0-9._/-]+$/.test(raw)) {
+      return { ok: false, reason: "安装目录包含非法字符（仅允许字母、数字、. _ - /）" };
+    }
+    if (raw.includes("..")) {
+      return { ok: false, reason: "安装目录不允许包含路径穿越（..）" };
+    }
+    return { ok: true, path: this.normalizeInstallPath(raw) };
+  }
+
+  private sanitizeDetectedInstallPath(input: string): string | null {
+    const raw = input.trim().replace(/\/+$/g, "");
+    if (!raw.startsWith("/")) return null;
+    if (!/^[A-Za-z0-9._/-]+$/.test(raw)) return null;
+    if (raw.includes("..")) return null;
+    const normalized = path.posix.normalize(raw);
+    if (normalized === "/") return null;
+    return normalized;
+  }
+
+  private sanitizeBackupName(input: string): string | null {
+    const name = input.trim();
+    if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) return null;
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) return null;
+    return name;
   }
 
   private async detectInstalledPath(): Promise<string> {
@@ -828,7 +913,11 @@ class OpenListPlugin extends Plugin {
         `bash -lc 'grep -E "^WorkingDirectory=" /etc/systemd/system/openlist.service 2>/dev/null | head -n1 | cut -d= -f2'`
       );
       const p = (stdout || "").trim();
-      if (p) return p;
+      if (p) {
+        const safePath = this.sanitizeDetectedInstallPath(p);
+        if (safePath) return safePath;
+        console.error(`[openlist] Ignoring unsafe WorkingDirectory from service file: ${p}`);
+      }
     } catch {}
     return "/opt/openlist";
   }

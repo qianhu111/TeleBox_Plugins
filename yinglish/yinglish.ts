@@ -1,20 +1,15 @@
-import { Plugin } from "../src/utils/pluginBase";
+import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
-import { getGlobalClient } from "../src/utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { Api } from "teleproto";
 import { safeGetMessages } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
-
 // HTML转义工具
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 class YinglishPlugin extends Plugin {
 
   description: string = `💋 <b>淫语翻译</b><br/><br/>
@@ -75,7 +70,7 @@ class YinglishPlugin extends Plugin {
         }
         else {
           await msg.edit({
-            text: '❌ <b>参数不足</b>\n\n💡 请提供要转换的文本或回复一条消息\n\n<b>用法:</b>\n• <code>${mainPrefix}yinglish 你好世界</code> - 转换指定文本\n• <code>${mainPrefix}yinglish</code> (回复消息) - 转换回复消息的内容',
+            text: `❌ <b>参数不足</b>\n\n💡 请提供要转换的文本或回复一条消息\n\n<b>用法:</b>\n• <code>${mainPrefix}yinglish 你好世界</code> - 转换指定文本\n• <code>${mainPrefix}yinglish</code> (回复消息) - 转换回复消息的内容`,
             parseMode: "html"
           });
           return;

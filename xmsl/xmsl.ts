@@ -5,11 +5,13 @@ import axios from 'axios';
 import { createDirectoryInAssets, createDirectoryInTemp } from '@utils/pathHelpers';
 import * as path from 'path';
 import * as fs from 'fs';
-import { JSONFilePreset } from 'lowdb/node';
-import { getGlobalClient } from '@utils/globalClient';
+import { openStore, type Store } from "@utils/lowdbStore";
+import { getGlobalClient } from '@utils/runtimeManager';
 import { execFile } from 'child_process';
 import { safeGetReplyMessage } from '@utils/safeGetMessages';
 import { promisify } from 'util';
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const execFileAsync = promisify(execFile);
 const XMSL_TEMP_DIR = createDirectoryInTemp('xmsl');
@@ -110,9 +112,6 @@ async function extractTgsFirstFrame(tgsBuffer: Buffer): Promise<Buffer | null> {
 		// 使用 rlottie-python 渲染 TGS 到 GIF
 		const pythonScript = `
 import sys
-import { safeGetReplyMessage } from "@utils/safeGetMessages";
-
-
 from rlottie_python import LottieAnimation
 anim = LottieAnimation.from_tgs(sys.argv[1])
 anim.save_animation(sys.argv[2])
@@ -236,7 +235,7 @@ class XMSLPlugin extends Plugin {
 	private async init() {
 		this.baseDir = createDirectoryInAssets('xmsl');
 		const configPath = path.join(this.baseDir, 'config.json');
-		this.db = await JSONFilePreset<XMSLConfig>(configPath, this.config);
+		this.db = await openStore<XMSLConfig>(configPath, this.config);
 		this.config = this.db.data;
 
 		// 从环境变量加载配置
@@ -261,15 +260,6 @@ class XMSLPlugin extends Plugin {
 			this.db.data = this.config;
 			await this.db.write();
 		}
-	}
-
-	private htmlEscape(text: string): string {
-		return text
-			.replace(/&/g, '&amp;')
-			.replace(/</g, '&lt;')
-			.replace(/>/g, '&gt;')
-			.replace(/"/g, '&quot;')
-			.replace(/'/g, '&#39;');
 	}
 
 	private removeThinkTags(text: string): string {
@@ -466,7 +456,7 @@ class XMSLPlugin extends Plugin {
 			}
 		} catch (error: any) {
 			await msg.edit({
-				text: `❌ 处理失败: ${this.htmlEscape(error.message)}`,
+				text: `❌ 处理失败: ${htmlEscape(error.message)}`,
 				parseMode: 'html',
 			});
 		}
@@ -475,7 +465,7 @@ class XMSLPlugin extends Plugin {
 	private async handleSet(msg: Api.Message, args: string[]) {
 		if (args.length < 2) {
 			await msg.edit({
-				text: '❌ 参数错误\n使用: <code>${mainPrefix}xm set [key] [value]</code>',
+				text: `❌ 参数错误\n使用: <code>${mainPrefix}xm set [key] [value]</code>`,
 				parseMode: 'html',
 			});
 			return;
@@ -519,12 +509,12 @@ class XMSLPlugin extends Plugin {
 
 			await this.saveConfig();
 			await msg.edit({
-				text: `✅ ${key} 已设置为: <code>${this.htmlEscape(value)}</code>`,
+				text: `✅ ${key} 已设置为: <code>${htmlEscape(value)}</code>`,
 				parseMode: 'html',
 			});
 		} catch (error: any) {
 			await msg.edit({
-				text: `❌ 设置失败: ${this.htmlEscape(error.message)}`,
+				text: `❌ 设置失败: ${htmlEscape(error.message)}`,
 				parseMode: 'html',
 			});
 		}
@@ -536,7 +526,7 @@ class XMSLPlugin extends Plugin {
 
 ${modeEmoji} 模式: ${this.config.apiMode}
 🔑 密钥: ${this.config.apiKey ? '✅ 已设置' : '❌ 未设置'}
-📍 地址: ${this.htmlEscape(this.config.baseUrl.replace(/\/$/, ''))}
+📍 地址: ${htmlEscape(this.config.baseUrl.replace(/\/$/, ''))}
 🤖 模型: ${this.config.model}
 
 使用  查看帮助`;
@@ -549,8 +539,8 @@ ${modeEmoji} 模式: ${this.config.apiMode}
 
 mode: ${this.config.apiMode}
 key: ${this.config.apiKey ? '✅ 已设置' : '❌ 未设置'}
-url: <code>${this.htmlEscape(this.config.baseUrl.replace(/\/$/, ''))}</code>
-model: <code>${this.htmlEscape(this.config.model)}</code>
+url: <code>${htmlEscape(this.config.baseUrl.replace(/\/$/, ''))}</code>
+model: <code>${htmlEscape(this.config.model)}</code>
 
 使用 <code>${mainPrefix}xm set [key] [value]</code> 修改配置`;
 
@@ -560,7 +550,7 @@ model: <code>${this.htmlEscape(this.config.model)}</code>
 	private async askAI(msg: Api.Message, question: string, imageInfo?: MediaInfo) {
 		if (!this.config.apiKey) {
 			await msg.edit({
-				text: '❌ 未设置 API 密钥\n使用: <code>${mainPrefix}xm set key [你的密钥]</code>',
+				text: `❌ 未设置 API 密钥\n使用: <code>${mainPrefix}xm set key [你的密钥]</code>`,
 				parseMode: 'html',
 			});
 			return;
@@ -568,7 +558,7 @@ model: <code>${this.htmlEscape(this.config.model)}</code>
 
 		if (!this.config.model) {
 			await msg.edit({
-				text: '❌ 未设置模型\n使用: <code>${mainPrefix}xm set model [模型名]</code>',
+				text: `❌ 未设置模型\n使用: <code>${mainPrefix}xm set model [模型名]</code>`,
 				parseMode: 'html',
 			});
 			return;
@@ -616,7 +606,7 @@ model: <code>${this.htmlEscape(this.config.model)}</code>
 
 			if (error.response?.status === 400) {
 				const apiError = error.response?.data?.error?.message || '请求格式错误';
-				errorMsg = `❌ API 请求错误: ${this.htmlEscape(apiError)}`;
+				errorMsg = `❌ API 请求错误: ${htmlEscape(apiError)}`;
 			} else if (error.response?.status === 401) {
 				errorMsg = '❌ API 密钥无效';
 			} else if (error.response?.status === 429) {
@@ -624,7 +614,7 @@ model: <code>${this.htmlEscape(this.config.model)}</code>
 			} else if (error.code === 'ECONNREFUSED') {
 				errorMsg = '❌ 无法连接到 API 服务器';
 			} else if (error.message) {
-				errorMsg = `❌ ${this.htmlEscape(error.message)}`;
+				errorMsg = `❌ ${htmlEscape(error.message)}`;
 			}
 
 			await msg.edit({

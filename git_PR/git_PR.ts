@@ -1,22 +1,15 @@
 
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
+import { resolvePluginAssetFile, createDirectoryInAssets } from "@utils/pathHelpers";
 import axios from "axios";
 
-// HTML转义函数
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>"']/g, (m) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#x27;'
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
+// HTML转义函数
 // Telegram 长消息处理
 const MAX_MESSAGE_LENGTH = 4096;
 function splitMessage(text: string): string[] {
@@ -84,11 +77,16 @@ class ConfigManager {
   private static async init(): Promise<void> {
     if (this.initialized) return;
     try {
-      const configPath = path.join(
-        createDirectoryInAssets("git_manager"),
-        "config.json"
-      );
-      this.db = await JSONFilePreset<Record<string, any>>(
+      const configPath = resolvePluginAssetFile({
+        plugin: "git_PR",
+        fileName: "config.json",
+        legacyDirs: ["git_manager", "git"],
+        legacyFiles: [
+          { dir: "git_manager", fileName: "config.json" },
+          { dir: "git", fileName: "config.json" },
+        ],
+      });
+      this.db = await openStore<Record<string, any>>(
         configPath,
         { ...DEFAULT_CONFIG }
       );
@@ -366,6 +364,55 @@ class GitManagerPlugin extends Plugin {
     report += `\n🎉 <b>操作完成:</b> ${successCount}个成功, ${failCount}个失败。`;
     await sendLongMessage(msg, report);
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "git_PR",
+    title: "git_PR",
+    description: "GitHub/GitLab PR 管理配置",
+    category: "插件配置",
+    icon: "🔀",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "token",
+            "label": "Access Token",
+            "type": "password",
+            "secret": true,
+            "description": "GitHub/GitLab 个人访问令牌"
+      },
+      {
+            "key": "baseUrl",
+            "label": "Git 实例地址",
+            "type": "string",
+            "default": "https://api.github.com",
+            "placeholder": "https://api.github.com",
+            "description": "Git API 地址，GitHub 用 https://api.github.com"
+      },
+      {
+            "key": "defaultOwner",
+            "label": "默认仓库所有者",
+            "type": "string",
+            "placeholder": "用户名或组织名",
+            "description": "默认的仓库所有者"
+      },
+      {
+            "key": "defaultRepo",
+            "label": "默认仓库名",
+            "type": "string",
+            "placeholder": "仓库名称",
+            "description": "默认的仓库名称"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new GitManagerPlugin();

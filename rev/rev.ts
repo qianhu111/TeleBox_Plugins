@@ -8,6 +8,8 @@ import { Api } from 'teleproto';
 import { promisify } from 'util';
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
@@ -87,12 +89,12 @@ class REVPlugin extends Plugin {
 
 				// 无有效内容时的提示
 				await msg.edit({
-					text: '❌ 请提供文本内容或回复一条支持的消息\n\n<b>支持的格式：</b>\n• 文本消息（逐行反转）\n• 图片（JPG/PNG/BMP/WebP）\n• 动图（GIF/.gif.mp4）\n• 贴纸（WebM）\n\n<b>使用方法：</b>\n<code>${mainPrefix}rev [文本]</code> 或回复消息使用 <code>${mainPrefix}rev [参数]</code>',
+					text: `❌ 请提供文本内容或回复一条支持的消息\n\n<b>支持的格式：</b>\n• 文本消息（逐行反转）\n• 图片（JPG/PNG/BMP/WebP）\n• 动图（GIF/.gif.mp4）\n• 贴纸（WebM）\n\n<b>使用方法：</b>\n<code>${mainPrefix}rev [文本]</code> 或回复消息使用 <code>${mainPrefix}rev [参数]</code>`,
 					parseMode: 'html',
 				});
 			} catch (error: any) {
 				await msg.edit({
-					text: `❌ 处理失败: ${this.htmlEscape(error.message)}`,
+					text: `❌ 处理失败: ${htmlEscape(error.message)}`,
 					parseMode: 'html',
 				});
 			}
@@ -578,15 +580,6 @@ class REVPlugin extends Plugin {
 			console.warn('删除消息失败', error);
 			return false;
 		}
-	}
-
-	private htmlEscape(text: string): string {
-		return text
-			.replace(/&/g, '&amp;')
-			.replace(/</g, '&lt;')
-			.replace(/>/g, '&gt;')
-			.replace(/"/g, '&quot;')
-			.replace(/'/g, '&#39;');
 	}
 }
 

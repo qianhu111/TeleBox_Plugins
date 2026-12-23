@@ -1,23 +1,18 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs/promises";
 import { statSync, existsSync } from "fs";
 import { CustomFile } from 'teleproto/client/uploads';
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
-
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
 
 interface UserConfig {
   target: string;
@@ -395,7 +390,6 @@ class PrometheusPlugin extends Plugin {
   
   constructor() {
     super();
-    this.initDB();
   }
   
   // 安全编辑（防 MESSAGE_EMPTY）
@@ -426,7 +420,7 @@ class PrometheusPlugin extends Plugin {
   private async initDB(): Promise<void> {
     try {
       const dbPath = path.join(createDirectoryInAssets("prometheus"), "config.json");
-      this.db = await JSONFilePreset<PrometheusDB>(dbPath, { users: {} });
+      this.db = await openStore<PrometheusDB>(dbPath, { users: {} });
     } catch (error) {
       console.error(`初始化数据库失败:`, error);
     }
@@ -835,10 +829,9 @@ class PrometheusPlugin extends Plugin {
           source: { chatId: sourceChatId, messageId: sourceMessageId }
         };
       } catch (forwardError: any) {
-        const errorMsg = forwardError.message || '';
-        const isRestricted = errorMsg.includes('SAVE') || 
-                           errorMsg.includes('FORWARD') || 
-                           errorMsg.includes('CHAT_FORWARDS_RESTRICTED');
+        // teleproto 的 RPC 错误名在 errorMessage（如 CHAT_FORWARDS_RESTRICTED），message 是人类可读描述
+        const errorName: string = forwardError?.errorMessage || forwardError?.message || '';
+        const isRestricted = /CHAT_FORWARDS_RESTRICTED|FORWARD|SAVE/.test(errorName);
         
         if (!isRestricted) throw forwardError;
         

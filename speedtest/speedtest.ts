@@ -1,11 +1,12 @@
+import { openStore, type Store } from "@utils/lowdbStore";
 /**
  * SpeedNext plugin for TeleBox - Network Speed Test
  * Converted from PagerMaid-Modify speednext.py
  */
 
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { TelegramClient } from "teleproto";
 import {
   createDirectoryInAssets,
@@ -18,6 +19,8 @@ import { promisify } from "util";
 import axios from "axios";
 import sharp from "sharp";
 import { getPrefixes } from "@utils/pluginManager";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -45,16 +48,6 @@ const help_txt = `<b>使用方法:</b>
 在任何测试命令中添加 <code>--system</code> 或 <code>-s</code> 标志使用系统已安装的speedtest
 例: <code>${commandName} --system</code> 或 <code>${commandName} -s 12345</code>`;
 // HTML escape function
-function htmlEscape(text: unknown): string {
-  const textStr = typeof text === "string" ? text : String(text ?? "");
-  return textStr
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/\'/g, "&#x27;");
-}
-
 
 const execAsync = promisify(exec);
 const ASSETS_DIR = createDirectoryInAssets("speedtest");
@@ -129,7 +122,7 @@ async function fillRoundedCorners(
     (() => {
       const dir = path.dirname(inputPath);
       const ext =
-        meta.format === "jpeg" || meta.format === "jpg" ? ".jpg" : ".png";
+        (meta.format as string) === "jpeg" || (meta.format as string) === "jpg" ? ".jpg" : ".png";
       const base = path.basename(inputPath, path.extname(inputPath));
       return path.join(dir, `${base}.filled${ext}`);
     })();
@@ -168,7 +161,7 @@ async function fillRoundedCorners(
   let composed = background.composite([{ input: innerBuf, left, top }]);
 
   // Encode based on original format; default to PNG if unknown
-  if (meta.format === "jpeg" || meta.format === "jpg") {
+  if ((meta.format as string) === "jpeg" || (meta.format as string) === "jpg") {
     composed = composed.jpeg({ quality: 95 });
   } else if (meta.format === "png" || !meta.format) {
     composed = composed.png({ compressionLevel: 9 });
@@ -1516,6 +1509,48 @@ class SpeednextPlugin extends Plugin {
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     speedtest,
     st: speedtest,
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "speedtest",
+    title: "speedtest",
+    description: "网络测速配置",
+    category: "插件配置",
+    icon: "🚀",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "default_server_id",
+            "label": "默认服务器 ID",
+            "type": "number",
+            "description": "Speedtest 默认使用的测试服务器 ID，留空=自动选择"
+      },
+      {
+            "key": "preferred_type",
+            "label": "首选消息类型",
+            "type": "select",
+            "options": [
+                  {
+                        "value": "text",
+                        "label": "文本"
+                  },
+                  {
+                        "value": "photo",
+                        "label": "图片"
+                  }
+            ],
+            "description": "测速结果的首选展示方式"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
   };
 }
 

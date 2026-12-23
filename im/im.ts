@@ -1,8 +1,9 @@
 import { getPrefixes } from "@utils/pluginManager";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { banUser } from "@utils/banUtils";
-import { Api, TelegramClient } from "telegram";
+import { Api, TelegramClient } from "teleproto";
 // 使用简化的事件类型定义
 interface NewMessageEvent {
   message: Api.Message;
@@ -11,9 +12,11 @@ interface NewMessageEvent {
 interface EditedMessageEvent {
   message: Api.Message;
 }
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as crypto from "crypto";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 // ==================== 类型定义 ====================
 type Action = "delete" | "ban";
@@ -68,19 +71,16 @@ const HELP_TEXT = `<b>🖼️ 图片监控插件 (image_monitor)</b>
 • 回复图片/媒体/贴纸使用 <code>.im [delete|ban]</code> - 快速添加（图片MD5/文件MD5/贴纸ID），未指定时使用默认操作`;
 
 // ==================== 工具函数 ====================
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>'"/]/g, (m) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#x27;",
-    "/": "&#x2F;",
-  }[m] || m));
-
 async function getPeerId(client: TelegramClient, msg: Api.Message, chatIdStr?: string): Promise<string | null> {
     try {
-        const peer = chatIdStr ? chatIdStr : msg.peerId;
+        if (!chatIdStr) {
+            if (msg.peerId instanceof Api.PeerChannel) return `-100${msg.peerId.channelId}`;
+            if (msg.peerId instanceof Api.PeerChat) return `-${msg.peerId.chatId}`;
+            if (msg.peerId instanceof Api.PeerUser) return `${msg.peerId.userId}`;
+            return null;
+        }
+
+        const peer = chatIdStr;
         const resolved = await client.getInputEntity(peer);
         if (resolved instanceof Api.InputPeerChannel) {
             return `-100${resolved.channelId}`;
@@ -138,7 +138,7 @@ class ConfigManager {
   static async init() {
     if (this.db) return;
     const dbPath = path.join(createDirectoryInAssets(PLUGIN_NAME), CONFIG_FILE);
-    this.db = await JSONFilePreset<Config>(dbPath, DEFAULT_CONFIG);
+    this.db = await openStore<Config>(dbPath, DEFAULT_CONFIG);
     // 迁移与标准化
     this.normalize();
   }
@@ -304,8 +304,6 @@ class ImageMonitorPlugin extends Plugin {
     const args = msg.text?.split(" ").slice(1) || [];
     const subCommand = args[0]?.toLowerCase();
     const config = await ConfigManager.getConfig();
-
-
 
     try {
       switch (subCommand) {
@@ -582,7 +580,6 @@ class ImageMonitorPlugin extends Plugin {
         console.error(`[${PLUGIN_NAME}] Failed to process media in message ${msg.id}:`, error);
     }
   }
-}
 
   cleanup(): void {
     for (const timer of pendingTimers) {
@@ -590,6 +587,48 @@ class ImageMonitorPlugin extends Plugin {
     }
     pendingTimers.clear();
   }
+
+// Panel Settings Adapter
+    panelAdapter: PanelSettingsAdapter = {
+      id: "im",
+      title: "im",
+      description: "图片监控配置：启用、监控群组、默认操作",
+      category: "插件配置",
+      icon: "🖼️",
+      getSchema: (): PanelSettingField[] => [
+        {
+              "key": "enabled",
+              "label": "启用监控",
+              "type": "boolean",
+              "description": "开启图片监控过滤"
+        },
+        {
+              "key": "defaultAction",
+              "label": "默认操作",
+              "type": "select",
+              "options": [
+                    {
+                          "value": "delete",
+                          "label": "删除"
+                    },
+                    {
+                          "value": "ban",
+                          "label": "封禁"
+                    }
+              ],
+              "description": "违规图片的默认处理方式"
+        }
+  ],
+      getValues: async (): Promise<Record<string, unknown>> => {
+        const db = await openStore<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
+        return db.data as unknown as Record<string, unknown>;
+      },
+      setValues: async (patch: Record<string, unknown>): Promise<void> => {
+        const db = await openStore<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
+        Object.assign(db.data, patch);
+        await db.write();
+      },
+    };
 }
 
 export default new ImageMonitorPlugin();

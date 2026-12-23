@@ -1,27 +1,47 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import dayjs from "dayjs";
 import relativeTime from "dayjs/plugin/relativeTime";
 import { safeGetMessages } from "@utils/safeGetMessages";
 import "dayjs/locale/zh-cn";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 // 配置 dayjs
 dayjs.extend(relativeTime);
 dayjs.locale('zh-cn');
 
-
 // 必需工具函数
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+// 解析 namebeta.com 的 SSE 流式响应，返回各事件对象
+function parseSSEResponse(raw: string): Array<{type: string; data: any}> {
+  const events: Array<{type: string; data: any}> = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data: ')) continue;
+    try {
+      const json = JSON.parse(trimmed.slice(6));
+      events.push(json);
+    } catch { /* skip malformed lines */ }
+  }
+  return events;
+}
+
+// 从 SSE 事件列表中提取 whois 原始文本
+function extractWhoisFromSSE(raw: string): string | null {
+  const events = parseSSEResponse(raw);
+  for (const evt of events) {
+    if (evt.type === 'check' && evt.data?.whois?.whois) {
+      return evt.data.whois.whois;
+    }
+  }
+  return null;
+}
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -84,7 +104,7 @@ class WhoisPlugin extends Plugin {
   }
 
   description = help_text;
-  private db?: Awaited<ReturnType<typeof JSONFilePreset<WhoisDB>>>;
+  private db?: Awaited<ReturnType<typeof openStore<WhoisDB>>>;
   private pluginDir: string;
   
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
@@ -110,7 +130,7 @@ class WhoisPlugin extends Plugin {
     };
     
     try {
-      this.db = await JSONFilePreset<WhoisDB>(dbPath, defaultData);
+      this.db = await openStore<WhoisDB>(dbPath, defaultData);
     } catch (error) {
       console.error("[whois] 数据库初始化失败:", error);
     }
@@ -122,7 +142,8 @@ class WhoisPlugin extends Plugin {
     if (!client) {
       await msg.edit({
         text: "❌ <b>客户端未初始化</b>",
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -136,10 +157,11 @@ class WhoisPlugin extends Plugin {
       
       // 明确请求帮助时才显示
       if (sub === "help" || sub === "h") {
-        await msg.edit({ 
-          text: help_text, 
-          parseMode: "html" 
-        });
+        await msg.edit({
+        text: help_text,
+        parseMode: "html",
+        linkPreview: false
+      });
         return;
       }
       
@@ -197,8 +219,10 @@ class WhoisPlugin extends Plugin {
       // 无参数时显示错误提示
       if (!domain) {
         await msg.edit({
-          parseMode: "html"
-        });
+        text: `❌ <b>请指定域名</b>\n\n💡 用法: <code>${mainPrefix}whois &lt;域名&gt;</code>\n或回复包含域名的消息后使用 <code>${mainPrefix}whois</code>`,
+        parseMode: "html",
+        linkPreview: false
+      });
         return;
       }
       
@@ -206,9 +230,10 @@ class WhoisPlugin extends Plugin {
       const domainRegex = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]?(?:\.[a-zA-Z]{2,})+$/;
       if (!domainRegex.test(domain)) {
         await msg.edit({
-          text: `❌ <b>域名格式无效</b>\n\n<b>输入的域名：</b> <code>${htmlEscape(domain)}</code>\n\n💡 请输入有效的域名，例如：\n• example.com\n• google.com\n• github.io`,
-          parseMode: "html"
-        });
+        text: `❌ <b>域名格式无效</b>\n\n<b>输入的域名：</b> <code>${htmlEscape(domain)}</code>\n\n💡 请输入有效的域名，例如：\n• example.com\n• google.com\n• github.io`,
+        parseMode: "html",
+        linkPreview: false
+      });
         return;
       }
       
@@ -222,26 +247,29 @@ class WhoisPlugin extends Plugin {
       // 渐进式状态反馈
       await msg.edit({
         text: `🔍 <b>正在查询域名信息...</b>\n\n<b>域名：</b> <code>${htmlEscape(domain)}</code>`,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       
-      // 使用 axios 进行请求
-      const response = await axios.get(`https://namebeta.com/api/search/check`, {
+      // namebeta.com 返回 SSE 流式响应，需获取原始文本并解析
+      const apiResponse = await axios.get<string>(`https://namebeta.com/api/search/check`, {
         params: { query: domain },
         timeout: 10000,
         headers: {
           'User-Agent': 'TeleBox/1.0'
-        }
+        },
+        responseType: 'text'
       });
       
-      if (response.status === 200 && response.data) {
-        const whoisData = response.data.whois?.whois;
+      if (apiResponse.status === 200 && apiResponse.data) {
+        const whoisData = extractWhoisFromSSE(apiResponse.data);
         
         if (!whoisData) {
           await msg.edit({
-            text: `❌ <b>查询失败</b>\n\n<b>域名：</b> <code>${htmlEscape(domain)}</code>\n\n💡 可能的原因：\n• 域名不存在或未注册\n• 域名格式不正确\n• WHOIS 信息不可用\n\n📖 请检查域名拼写是否正确`,
-            parseMode: "html"
-          });
+        text: `❌ <b>查询失败</b>\n\n<b>域名：</b> <code>${htmlEscape(domain)}</code>\n\n💡 可能的原因：\n• 域名不存在或未注册\n• 域名格式不正确\n• WHOIS 信息不可用\n\n📖 请检查域名拼写是否正确`,
+        parseMode: "html",
+        linkPreview: false
+      });
           return;
         }
         
@@ -292,9 +320,10 @@ class WhoisPlugin extends Plugin {
         
       } else {
         await msg.edit({
-          text: `❌ <b>API 服务器错误</b>\n\n<b>状态码：</b> ${response.status}\n\n💡 请稍后重试`,
-          parseMode: "html"
-        });
+        text: `❌ <b>API 服务器错误</b>\n\n<b>状态码：</b> ${apiResponse.status}\n\n💡 请稍后重试`,
+        parseMode: "html",
+        linkPreview: false
+      });
       }
       
     } catch (error: any) {
@@ -318,7 +347,8 @@ class WhoisPlugin extends Plugin {
       
       await msg.edit({
         text: errorMessage,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
     }
   }
@@ -424,16 +454,18 @@ class WhoisPlugin extends Plugin {
     }
     
     await msg.edit({
-      text: formattedOutput,
-      parseMode: "html"
-    });
+        text: formattedOutput,
+        parseMode: "html",
+        linkPreview: false
+      });
   }
   
   private async handleBatchQuery(msg: Api.Message, domains: string[]) {
     if (domains.length === 0) {
       await msg.edit({
         text: `❌ <b>请提供要查询的域名</b>\n\n💡 使用示例：<code>${mainPrefix}whois batch google.com github.com</code>`,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -441,15 +473,17 @@ class WhoisPlugin extends Plugin {
     if (domains.length > 10) {
       await msg.edit({
         text: `❌ <b>批量查询限制</b>\n\n每次最多查询 10 个域名，您提供了 ${domains.length} 个`,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
     
     await msg.edit({
-      text: `🔍 <b>批量查询中...</b>\n\n<b>域名数量：</b> ${domains.length}`,
-      parseMode: "html"
-    });
+        text: `🔍 <b>批量查询中...</b>\n\n<b>域名数量：</b> ${domains.length}`,
+        parseMode: "html",
+        linkPreview: false
+      });
     
     const results: string[] = [];
     let successCount = 0;
@@ -461,7 +495,8 @@ class WhoisPlugin extends Plugin {
       // 更新进度
       await msg.edit({
         text: `🔍 <b>批量查询中...</b>\n\n<b>进度：</b> ${i + 1}/${domains.length}\n<b>当前域名：</b> <code>${htmlEscape(domain)}</code>`,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       
       try {
@@ -474,24 +509,31 @@ class WhoisPlugin extends Plugin {
         }
         
         // 查询域名
-        const response = await axios.get(`https://namebeta.com/api/search/check`, {
+        const batchResponse = await axios.get<string>(`https://namebeta.com/api/search/check`, {
           params: { query: domain },
-          timeout: 5000,
-          headers: { 'User-Agent': 'TeleBox/1.0' }
+          timeout: 10000,
+          headers: { 'User-Agent': 'TeleBox/1.0' },
+          responseType: 'text'
         });
         
-        if (response.status === 200 && response.data?.whois?.whois) {
-          results.push(`✅ <code>${htmlEscape(domain)}</code>`);
-          successCount++;
+        if (batchResponse.status === 200 && batchResponse.data) {
+          const whoisData = extractWhoisFromSSE(batchResponse.data);
           
-          // 保存到缓存
-          const whoisData = response.data.whois.whois;
-          const record: WhoisRecord = {
-            domain,
-            rawData: whoisData,
-            queryTime: new Date().toISOString()
-          };
-          await this.saveWhoisRecord(record);
+          if (whoisData) {
+            results.push(`✅ <code>${htmlEscape(domain)}</code>`);
+            successCount++;
+            
+            // 保存到缓存
+            const record: WhoisRecord = {
+              domain,
+              rawData: whoisData,
+              queryTime: new Date().toISOString()
+            };
+            await this.saveWhoisRecord(record);
+          } else {
+            results.push(`❌ <code>${htmlEscape(domain)}</code> - 查询失败`);
+            failCount++;
+          }
         } else {
           results.push(`❌ <code>${htmlEscape(domain)}</code> - 查询失败`);
           failCount++;
@@ -516,16 +558,18 @@ class WhoisPlugin extends Plugin {
     output += `\n\n💡 使用 <code>${mainPrefix}whois history</code> 查看详细信息`;
     
     await msg.edit({
-      text: output,
-      parseMode: "html"
-    });
+        text: output,
+        parseMode: "html",
+        linkPreview: false
+      });
   }
   
   private async showHistory(msg: Api.Message) {
     if (!this.db) {
       await msg.edit({
         text: "❌ <b>数据库未初始化</b>",
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -534,7 +578,8 @@ class WhoisPlugin extends Plugin {
     if (history.length === 0) {
       await msg.edit({
         text: `📭 <b>暂无查询历史</b>\n\n💡 使用 <code>${mainPrefix}whois &lt;域名&gt;</code> 开始查询`,
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -571,16 +616,18 @@ class WhoisPlugin extends Plugin {
     output += `💡 使用 <code>${mainPrefix}whois clear</code> 清除历史记录`;
     
     await msg.edit({
-      text: output,
-      parseMode: "html"
-    });
+        text: output,
+        parseMode: "html",
+        linkPreview: false
+      });
   }
   
   private async clearHistory(msg: Api.Message) {
     if (!this.db) {
       await msg.edit({
         text: "❌ <b>数据库未初始化</b>",
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -591,7 +638,8 @@ class WhoisPlugin extends Plugin {
     if (historyCount === 0 && cacheCount === 0) {
       await msg.edit({
         text: "📭 <b>没有需要清除的记录</b>",
-        parseMode: "html"
+        parseMode: "html",
+        linkPreview: false
       });
       return;
     }
@@ -602,10 +650,40 @@ class WhoisPlugin extends Plugin {
     await this.db.write();
     
     await msg.edit({
-      text: `🗑️ <b>清除完成</b>\n\n• 清除历史记录：${historyCount} 条\n• 清除缓存：${cacheCount} 个域名`,
-      parseMode: "html"
-    });
+        text: `🗑️ <b>清除完成</b>\n\n• 清除历史记录：${historyCount} 条\n• 清除缓存：${cacheCount} 个域名`,
+        parseMode: "html",
+        linkPreview: false
+      });
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "whois",
+    title: "whois",
+    description: "域名 Whois 查询配置",
+    category: "插件配置",
+    icon: "🔎",
+    getSchema: (): PanelSettingField[] => [
+      {
+        "key": "timeout",
+        "label": "超时 (秒)",
+        "type": "number",
+        "min": 5,
+        "max": 60,
+        "default": 15,
+        "description": "域名查询超时时间"
+      }
+    ],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 
 }
 

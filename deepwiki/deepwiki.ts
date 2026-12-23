@@ -1,7 +1,7 @@
-import { Plugin, type PluginRuntimeContext } from "@utils/pluginBase";
+import { Plugin , type PluginRuntimeContext, type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { TelegramFormatter } from "@utils/telegramFormatter";
 import { TelegraphFormatter } from "@utils/telegraphFormatter";
@@ -184,14 +184,14 @@ class DeepWikiStore {
     const mainFile = path.join(baseDir, "config.json");
     const ctxFile = path.join(baseDir, "context.json");
 
-    this.dbMain = await JSONFilePreset<MainDB>(mainFile, { chats: {}, telegraphToken: "" });
+    this.dbMain = await openStore<MainDB>(mainFile, { chats: {}, telegraphToken: "" });
     await this.dbMain.read();
     this.dbMain.data ||= { chats: {}, telegraphToken: "" };
     this.dbMain.data.chats ||= {};
     this.dbMain.data.telegraphToken ||= "";
     await this.dbMain.write();
 
-    this.dbCtx = await JSONFilePreset<CtxDB>(ctxFile, { chats: {} });
+    this.dbCtx = await openStore<CtxDB>(ctxFile, { chats: {} });
     await this.dbCtx.read();
     this.dbCtx.data ||= { chats: {} };
     this.dbCtx.data.chats ||= {};
@@ -999,6 +999,47 @@ class DeepWikiPlugin extends Plugin {
   async onUnload(): Promise<void> {
     await this.cleanup();
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "deepwiki",
+    title: "deepwiki",
+    description: "DeepWiki 配置",
+    category: "插件配置",
+    icon: "📚",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "apiKey",
+            "label": "API 密钥",
+            "type": "password",
+            "secret": true,
+            "description": "DeepWiki API 密钥"
+      },
+      {
+            "key": "baseUrl",
+            "label": "API 地址",
+            "type": "string",
+            "placeholder": "https://api.deepwiki.com",
+            "description": "DeepWiki API 地址"
+      },
+      {
+            "key": "defaultModel",
+            "label": "默认模型",
+            "type": "string",
+            "placeholder": "gpt-4o",
+            "description": "默认使用的模型名称"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("deepwiki"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("deepwiki"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new DeepWikiPlugin();

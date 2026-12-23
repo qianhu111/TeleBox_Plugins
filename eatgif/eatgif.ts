@@ -1,4 +1,4 @@
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import sharp from "sharp";
 import axios from "axios";
 import {
@@ -8,13 +8,18 @@ import {
 import { getPrefixes } from "@utils/pluginManager";
 import path from "path";
 import fs from "fs";
-import { Api } from "teleproto";
+import { Api, utils } from "teleproto";
+import type { EntityLike } from "teleproto/define";
+import bigInteger from "big-integer";
 import { encode, UnencodedFrame } from "modern-gif";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
-const execAsync = promisify(exec);
+import { htmlEscape } from "@utils/htmlEscape";
+import { openStore, type Store } from "@utils/lowdbStore";
+
+const execFileAsync = promisify(execFile);
 
 // 由于gif可能很多帧，最好缓存在本地，而不是每次都远程拿不同的帧数
 const ASSET_PATH = createDirectoryInAssets("eatgif");
@@ -50,7 +55,7 @@ interface EatGifListConfig {
 
 // 测试时可以更换主体url
 const baseRepoURL =
-  "https://github.com/TeleBoxOrg/TeleBox_Plugins/raw/refs/heads/main/eatgif/";
+  "https://github.com/TeleBoxOrg/TeleBox-Plugins/raw/refs/heads/main/eatgif/";
 const baseConfigURL = baseRepoURL + "config.json";
 
 let config: EatGifListConfig;
@@ -75,21 +80,6 @@ const help_text = `🧩 <b>头像动图表情</b>
 • <b>空/ list</b>：查看表情列表
 • <b>生成</b>：回复目标并输入名称`;
 
-const htmlEscape = (text: string): string =>
-  String(text || "").replace(
-    /[&<>"']/g,
-    (m) =>
-      ((
-        {
-          "&": "&amp;",
-          "<": "&lt;",
-          ">": "&gt;",
-          '"': "&quot;",
-          "'": "&#x27;",
-        } as any
-      )[m] || m)
-  );
-
 async function ensureConfig(): Promise<void> {
   if (!config) await loadGifListConfig(baseConfigURL);
 }
@@ -97,6 +87,49 @@ async function ensureConfig(): Promise<void> {
 async function loadGifDetailConfig(url: string): Promise<EatGifConfig> {
   const res = await axios.get(baseRepoURL + url);
   return res.data;
+}
+
+/**
+ * 头像始终是小文件，直接通过其所属 DC 请求单个 upload.GetFile chunk。
+ * 避免 teleproto downloadProfilePhoto 进入 MediaScheduler 的 5 × 15 秒重试链。
+ */
+export async function downloadAvatarDirect(
+  client: NonNullable<Api.Message["client"]>,
+  entityLike: EntityLike,
+): Promise<Buffer | undefined> {
+  const entity = entityLike instanceof Api.User ||
+    entityLike instanceof Api.Chat ||
+    entityLike instanceof Api.Channel
+    ? entityLike
+    : await client.getEntity(entityLike);
+  if (!("photo" in entity)) return undefined;
+  const photo = entity.photo;
+  if (
+    !photo ||
+    photo instanceof Api.UserProfilePhotoEmpty ||
+    photo instanceof Api.ChatPhotoEmpty
+  ) {
+    return undefined;
+  }
+
+  const result = await client.invoke(
+    new Api.upload.GetFile({
+      location: new Api.InputPeerPhotoFileLocation({
+        peer: utils.getInputPeer(entity),
+        photoId: photo.photoId,
+        big: false,
+      }),
+      offset: bigInteger.zero,
+      limit: 512 * 1024,
+      precise: true,
+    }),
+    photo.dcId,
+  );
+
+  if (!(result instanceof Api.upload.File)) return undefined;
+  return Buffer.isBuffer(result.bytes) && result.bytes.length > 0
+    ? result.bytes
+    : undefined;
 }
 
 // 由于很多帧，每个帧又有不同的mask等配置，最好就是缓存
@@ -254,11 +287,9 @@ class EatGifPlugin extends Plugin {
 
     fs.writeFileSync(gifPath, Buffer.from(output));
 
-    const cmd = `ffmpeg -y -i ${gifPath} -c:v libvpx-vp9 -b:v 0 -crf 41 -pix_fmt yuva420p -auto-alt-ref 0 ${webmPath}`;
-
     try {
       await msg.edit({ text: "⏳ 正在转换为 webm 格式..." });
-      await execAsync(cmd);
+      await execFileAsync('ffmpeg', ['-y', '-i', gifPath, '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '41', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', webmPath]);
       await msg.client?.sendFile(msg.peerId, {
         file: webmPath,
         attributes: [
@@ -369,6 +400,7 @@ class EatGifPlugin extends Plugin {
       left: role.x,
     };
   }
+
   // 获取头像等数据
   private async getSelfAvatarBuffer(
     msg: Api.Message,
@@ -378,10 +410,10 @@ class EatGifPlugin extends Plugin {
     if (!meId) {
       return;
     }
-    const meAvatarBuffer = (await msg.client?.downloadProfilePhoto(meId, {
-      isBig: false,
-    })) as Buffer | undefined;
-    return meAvatarBuffer;
+    const client = msg.client;
+    if (!client) return;
+    const meEntity = trigger?.sender ?? msg.sender ?? meId;
+    return downloadAvatarDirect(client, meEntity);
   }
 
   private async getYouAvatarBuffer(
@@ -393,15 +425,73 @@ class EatGifPlugin extends Plugin {
       replyTo = await safeGetReplyMessage(trigger);
     }
     if (!replyTo?.senderId) return;
-    const youAvatarBuffer = await msg.client?.downloadProfilePhoto(
-      replyTo?.senderId,
-      {
-        isBig: false,
-      }
-    );
-    return youAvatarBuffer as Buffer | undefined;
+    const client = msg.client;
+    if (!client) return;
+    return downloadAvatarDirect(client, replyTo.sender ?? replyTo.senderId);
   }
 
+// Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "eatgif",
+    title: "eatgif",
+    description: "吃 GIF 动图配置",
+    category: "插件配置",
+    icon: "🎬",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "x",
+            "label": "X 坐标偏移",
+            "type": "number",
+            "min": -100,
+            "max": 100,
+            "default": 0,
+            "description": "水平方向偏移量"
+      },
+      {
+            "key": "y",
+            "label": "Y 坐标偏移",
+            "type": "number",
+            "min": -100,
+            "max": 100,
+            "default": 0,
+            "description": "垂直方向偏移量"
+      },
+      {
+            "key": "mask",
+            "label": "遮罩形状",
+            "type": "string",
+            "default": "circle",
+            "description": "可选 circle(圆形), square(方形), heart(心形)"
+      },
+      {
+            "key": "rotate",
+            "label": "旋转角度",
+            "type": "number",
+            "min": -360,
+            "max": 360,
+            "default": 0,
+            "description": "旋转角度，正数=顺时针"
+      },
+      {
+            "key": "brightness",
+            "label": "亮度",
+            "type": "number",
+            "min": 0,
+            "max": 200,
+            "default": 100,
+            "description": "亮度百分比，100=原始"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new EatGifPlugin();

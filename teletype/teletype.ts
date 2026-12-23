@@ -1,21 +1,16 @@
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
-
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
 
 class TeletypePlugin extends Plugin {
 
@@ -51,7 +46,7 @@ class TeletypePlugin extends Plugin {
   private async initDatabase(): Promise<void> {
     try {
       const dbPath = path.join(createDirectoryInAssets(this.PLUGIN_NAME), "config.json");
-      this.db = await JSONFilePreset(dbPath, {
+      this.db = await openStore(dbPath, {
         autoMode: false,
         enabledUsers: [] as string[]
       });
@@ -248,7 +243,7 @@ class TeletypePlugin extends Plugin {
         }
         
       } catch (error: any) {
-        if (!error.message?.includes("MESSAGE_NOT_MODIFIED")) {
+        if (!this.isMessageNotModified(error)) {
           throw error;
         }
         continue;
@@ -257,25 +252,15 @@ class TeletypePlugin extends Plugin {
       await this.sleep(interval);
     }
     
-    const finalText = htmlEscape(text);
-    try {
-      if (currentMsg) {
-        await currentMsg.edit({
-          text: finalText,
-          parseMode: "html"
-        });
-      }
-    } catch (error: any) {
-      if (!error.message?.includes("MESSAGE_NOT_MODIFIED")) {
-        throw error;
-      }
-    }
+    // The final loop iteration has already removed the cursor and written the
+    // completed text. Editing it again produces Telegram's MESSAGE_NOT_MODIFIED
+    // response, which is not an actual failure.
   }
   
   private async handleError(msg: Api.Message, error: any): Promise<void> {
     console.error(`[${this.PLUGIN_NAME}] Error:`, error);
     
-    if (error.message?.includes("MESSAGE_NOT_MODIFIED")) {
+    if (this.isMessageNotModified(error)) {
       return;
     }
     
@@ -296,6 +281,39 @@ class TeletypePlugin extends Plugin {
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
+
+  private isMessageNotModified(error: any): boolean {
+    const message = String(error?.message ?? error).toLowerCase();
+    return message.includes("message_not_modified") ||
+      message.includes("message wasn't modified") ||
+      message.includes("message was not modified");
+  }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "teletype",
+    title: "teletype",
+    description: "电传打字机配置",
+    category: "插件配置",
+    icon: "⌨️",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "enabled",
+            "label": "启用",
+            "type": "boolean",
+            "description": "开启 Teletype 消息同步功能"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new TeletypePlugin();

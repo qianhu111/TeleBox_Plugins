@@ -1,4 +1,6 @@
-import { Plugin } from "@utils/pluginBase";
+import * as path from "path";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import sharp from "sharp";
 import axios from "axios";
 import { Api } from "teleproto";
@@ -8,7 +10,19 @@ import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
+const MAX_ASSET_CACHE_SIZE = 100;
 const assetBufferCache = new Map<string, Buffer>();
+
+function trimAssetCache(): void {
+  if (assetBufferCache.size <= MAX_ASSET_CACHE_SIZE) return;
+  const excess = assetBufferCache.size - MAX_ASSET_CACHE_SIZE;
+  let count = 0;
+  for (const key of Array.from(assetBufferCache.keys())) {
+    if (count >= excess) break;
+    assetBufferCache.delete(key);
+    count++;
+  }
+}
 
 interface RoleConfig {
   x: number;
@@ -41,7 +55,7 @@ let config: EatConfig = {};
 let resourceBaseUrl = "";
 
 let baseConfigURL =
-  "https://raw.githubusercontent.com/TeleBoxOrg/TeleBox_Plugins/refs/heads/main/eat/config.json";
+  "https://raw.githubusercontent.com/TeleBoxOrg/TeleBox-Plugins/refs/heads/main/eat/config.json";
 
 function resolveResourceUrl(path: string): string {
   if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -117,6 +131,7 @@ async function getAssetBuffer(url: string): Promise<Buffer> {
   });
   const buf = Buffer.from(response.data);
   assetBufferCache.set(absoluteUrl, buf);
+  trimAssetCache();
   return buf;
 }
 
@@ -441,6 +456,11 @@ ${mainPrefix}eat set</pre>
 class EatPlugin extends Plugin {
 
   description: string = `${help_text}`;
+
+  cleanup(): void {
+    assetBufferCache.clear();
+  }
+
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     eat: async (msg, trigger?: Api.Message) => {
       await fn(msg, trigger);
@@ -449,6 +469,71 @@ class EatPlugin extends Plugin {
       await fn(msg, trigger, true);
     },
   };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "eat",
+    title: "eat",
+    description: "吃表情配置",
+    category: "插件配置",
+    icon: "😋",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "x",
+            "label": "X 坐标偏移",
+            "type": "number",
+            "min": -100,
+            "max": 100,
+            "default": 0,
+            "description": "水平方向偏移量"
+      },
+      {
+            "key": "y",
+            "label": "Y 坐标偏移",
+            "type": "number",
+            "min": -100,
+            "max": 100,
+            "default": 0,
+            "description": "垂直方向偏移量"
+      },
+      {
+            "key": "mask",
+            "label": "遮罩形状",
+            "type": "string",
+            "default": "circle",
+            "description": "可选 circle(圆形), square(方形), heart(心形)"
+      },
+      {
+            "key": "brightness",
+            "label": "亮度",
+            "type": "number",
+            "min": 0,
+            "max": 200,
+            "default": 100,
+            "description": "亮度百分比，100=原始"
+      },
+      {
+            "key": "rotate",
+            "label": "旋转角度",
+            "type": "number",
+            "min": -360,
+            "max": 360,
+            "default": 0,
+            "description": "旋转角度，正数=顺时针"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eat"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eat"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new EatPlugin();
+
+import { createDirectoryInAssets } from "@utils/pathHelpers";

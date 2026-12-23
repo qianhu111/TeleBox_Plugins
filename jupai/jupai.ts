@@ -2,18 +2,11 @@ import axios from "axios";
 import { getPrefixes } from "@utils/pluginManager";
 import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { CustomFile } from "teleproto/client/uploads.js";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#x27;",
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
 const timeout = 60000;
 const prefixes = getPrefixes();

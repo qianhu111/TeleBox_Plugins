@@ -1,19 +1,15 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { htmlEscape } from "@utils/htmlEscape";
+
 // HTML转义函数
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
 
 const parseTimeString = (timeStr: string): number => {
   const match = timeStr.match(/^(\d+)([smhd])?$/i);
@@ -36,14 +32,13 @@ const parseTimeString = (timeStr: string): number => {
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
 function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
-  const t = scheduleTimer(() => {
+  const t = setTimeout(() => {
     pendingTimers.delete(t);
     fn();
   }, ms);
   pendingTimers.add(t);
   return t;
 }
-
 
 class PortballPlugin extends Plugin {
 
@@ -277,13 +272,11 @@ class PortballPlugin extends Plugin {
       }
     }, seconds * 1000);
   }
-}
-
-
   cleanup(): void {
     for (const timer of pendingTimers) {
       clearTimeout(timer);
     }
     pendingTimers.clear();
   }
+}
 export default new PortballPlugin();

@@ -3,16 +3,18 @@
  * 引用某用户/频道的消息，回复 ${mainPrefix}uai zj/fx 进行总结/分析
  * 支持消息折叠显示，保持AI回答中的HTML格式
  */
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { TelegramFormatter } from "@utils/telegramFormatter";
 import { safeGetMessages } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -57,15 +59,6 @@ const DEFAULT_CONFIG: UAIConfig = {
 };
 
 // ========== 工具函数 ==========
-function htmlEscape(t: string): string {
-    return t
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-}
-
 // 应用折叠功能
 const applyWrap = (s: string, collapse?: boolean): string => {
     if (!collapse) return s;
@@ -106,7 +99,7 @@ function parseTimeLimit(s: string): number | null {
 
 // ========== 数据库 ==========
 async function getDB() {
-    const db = await JSONFilePreset<UAIConfig>(DB_PATH, DEFAULT_CONFIG);
+    const db = await openStore<UAIConfig>(DB_PATH, DEFAULT_CONFIG);
     // 确保所有字段都存在
     if (!db.data.providers) db.data.providers = {};
     if (!db.data.prompts) db.data.prompts = {};
@@ -225,8 +218,11 @@ async function collectMessages(
     // 构建迭代器参数
     const iterParams: any = { limit: maxCount };
 
-    // 如果需要按用户过滤，使用 fromUser 参数（直接让 API 过滤，避免 flood wait）
-    if (filterSenderId) {
+    // `fromUser` works for groups/channels, but Telegram does not reliably
+    // support that server-side filter for a one-to-one dialog. In a private
+    // chat, iterate the dialog and filter by sender locally instead.
+    const isPrivateChat = Boolean(chatPeerId?.userId);
+    if (filterSenderId && !isPrivateChat) {
         try {
             // 尝试获取用户实体
             const userEntity = await client.getEntity(filterSenderId);
@@ -239,9 +235,16 @@ async function collectMessages(
         }
     }
 
-    const messageIterator = client.iterMessages(chatPeerId, iterParams);
     const normalizedFilterId = filterSenderId ? normalizeId(filterSenderId) : null;
-    const needManualFilter = filterSenderId && !iterParams.fromUser;
+    const needManualFilter = Boolean(filterSenderId && !iterParams.fromUser);
+
+    // A count limit must account for messages sent by the other participant
+    // when filtering locally in a private dialog.
+    if (needManualFilter && limit.type === "count") {
+        iterParams.limit = Math.min(maxCount * 20, 3000);
+    }
+
+    const messageIterator = client.iterMessages(chatPeerId, iterParams);
 
     for await (const msg of messageIterator) {
         const m = msg as any;
@@ -327,7 +330,6 @@ const getHelpText = () => `⚙️ <b>UAI - 用户消息AI分析</b>
 class UAIPlugin extends Plugin {
     cleanup(): void {
   }
-
 
     name = "uai";
     description = () => getHelpText();
@@ -501,7 +503,7 @@ class UAIPlugin extends Plugin {
 
             // 检查 AI 配置
             if (!db.data.default_provider || !db.data.providers[db.data.default_provider]) {
-                await msg.edit({ text: "❌ 请先配置 AI 供应商\n\n使用: <code>${mainPrefix}uai add 名称 url key type</code>", parseMode: "html" });
+                await msg.edit({ text: `❌ 请先配置 AI 供应商\n\n使用: <code>${mainPrefix}uai add 名称 url key type</code>`, parseMode: "html" });
                 return;
             }
 
@@ -643,6 +645,48 @@ class UAIPlugin extends Plugin {
             }
         }
     };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "uai",
+    title: "uai",
+    description: "UAI 对话配置：提供者、预设提示词、超时",
+    category: "插件配置",
+    icon: "🤖",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "default_provider",
+            "label": "默认提供商",
+            "type": "string",
+            "placeholder": "如: openai",
+            "description": "默认使用的 AI 提供商"
+      },
+      {
+            "key": "timeout",
+            "label": "超时 (秒)",
+            "type": "number",
+            "min": 10,
+            "max": 300,
+            "default": 60,
+            "description": "AI 请求超时时间"
+      },
+      {
+            "key": "collapse",
+            "label": "折叠输出",
+            "type": "boolean",
+            "description": "启用后输出内容折叠显示"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new UAIPlugin();

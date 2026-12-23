@@ -1,25 +1,20 @@
 import { getPrefixes } from "@utils/pluginManager";
 import { Plugin } from "@utils/pluginBase";
 import { Api, TelegramClient } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import * as path from "path";
 import * as fs from "fs";
 import bigInt from "big-integer";
-import { Low } from "lowdb";
-import { JSONFile } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { htmlEscape } from "@utils/htmlEscape";
+
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML转义工具（每个插件必须实现）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 帮助文档常量
 const help_text = `<b>批量删除</b>
 
@@ -55,11 +50,10 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 
 // 初始化 lowdb
-let db: Low<DatabaseSchema>;
+let db: Store<DatabaseSchema>;
 
 const initDatabase = async () => {
-  const adapter = new JSONFile<DatabaseSchema>(DB_FILE);
-  db = new Low(adapter, { tasks: [] });
+  db = await openStore<DatabaseSchema>(DB_FILE, { tasks: [] });
   await db.read();
 };
 

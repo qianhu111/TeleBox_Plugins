@@ -1,22 +1,19 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import bigInt, { BigInteger } from "big-integer";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // Helper to escape HTML special characters.
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>"']/g, (m) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;'
-  }[m] || m));
-
 // A whitelist of standard emojis that are valid for reactions.
 const AVAILABLE_REACTIONS = "👍👎❤️🔥🥰👏😁🤔🤯😱🤬😢🎉🤩🤮💩🙏👌🕊🤡🥱🥴😍🐳❤️‍🔥🌚🌭💯🤣⚡️🍌🏆💔🤨😐🍓🍾💋🖕😈😎😇😤🏻‍💻";
 
@@ -129,14 +126,50 @@ class TracePlugin extends Plugin {
       build(): { text: string, entities: Api.TypeMessageEntity[] } {
           return { text: this.text.trim(), entities: this.entities };
       }
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "trace",
+    title: "trace",
+    description: "网络路由追踪配置",
+    category: "插件配置",
+    icon: "🔍",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "timeout",
+            "label": "超时 (秒)",
+            "type": "number",
+            "min": 5,
+            "max": 120,
+            "default": 30,
+            "description": "每次追踪的超时时间"
+      },
+      {
+            "key": "maxHops",
+            "label": "最大跳数",
+            "type": "number",
+            "min": 5,
+            "max": 64,
+            "default": 30,
+            "description": "最大路由跳数"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
     };
   }
 
   private async initializeDB() {
     const dbPath = path.join(createDirectoryInAssets("trace"), "db.json");
-    this.db = await JSONFilePreset<TraceDB>(dbPath, defaultState);
+    this.db = await openStore<TraceDB>(dbPath, defaultState);
   }
-
 
   private scheduleDelete(msg: Api.Message, seconds: number): void {
     let timer: ReturnType<typeof setTimeout>;

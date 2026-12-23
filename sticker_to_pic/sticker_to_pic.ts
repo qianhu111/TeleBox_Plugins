@@ -1,24 +1,20 @@
-import { Plugin } from "../src/utils/pluginBase";
-import { getGlobalClient } from "../src/utils/globalClient";
-import { getPrefixes } from "../src/utils/pluginManager";
+import { Plugin } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
+import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import * as fs from "fs";
 import * as path from "path";
-import { execSync } from "child_process";
+import { execSync, execFileSync } from "child_process";
 import * as os from "os";
 import { safeGetMessages } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML转义工具
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 自动安装ImageMagick（静默安装，无需用户干预）
 const ensureImageMagick = async (showProgress: boolean = false, msg?: Api.Message): Promise<boolean> => {
   try {
@@ -285,6 +281,7 @@ class StickerToPicPlugin extends Plugin {
       } else {
         // 未知子命令，提示错误
         await msg.edit({
+          text: `❌ <b>未知子命令:</b> <code>${htmlEscape(sub)}</code>\n\n请使用 <code>${mainPrefix}stp help</code> 查看可用选项`,
           parseMode: "html"
         });
         return;
@@ -329,6 +326,7 @@ class StickerToPicPlugin extends Plugin {
        
       if (!targetMsg.media || !(targetMsg.media instanceof Api.MessageMediaDocument)) {
         await msg.edit({
+          text: "❌ <b>请回复一个贴纸消息</b>",
           parseMode: "html"
         });
         return;
@@ -423,21 +421,20 @@ class StickerToPicPlugin extends Plugin {
           });
         }
 
-
         try {
-          let convertCmd: string;
-          
+          let convertArgs: string[];
+
           if (outputFormat === 'png') {
             if (keepTransparency) {
-              convertCmd = `convert "${stickerPath}" "${outputPath}"`;
+              convertArgs = [stickerPath, outputPath];
             } else {
-              convertCmd = `convert "${stickerPath}" -background white -alpha remove "${outputPath}"`;
+              convertArgs = [stickerPath, "-background", "white", "-alpha", "remove", outputPath];
             }
           } else {
-            convertCmd = `convert "${stickerPath}" -background white -alpha remove -alpha off "${outputPath}"`;
+            convertArgs = [stickerPath, "-background", "white", "-alpha", "remove", "-alpha", "off", outputPath];
           }
-          
-          execSync(convertCmd, { stdio: 'ignore' });
+
+          execFileSync("convert", convertArgs, { stdio: 'ignore' });
           
           if (!fs.existsSync(outputPath)) {
             throw new Error('转换失败：输出文件未生成');

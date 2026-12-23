@@ -1,20 +1,15 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api, TelegramClient } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
-
 // HTML转义工具（每个插件必须实现）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 帮助文档常量
 const help_text = `<b>⚠️ 一键跑路</b>
 
@@ -30,14 +25,13 @@ const sleep = (ms: number): Promise<void> =>
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
 function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
-  const t = scheduleTimer(() => {
+  const t = setTimeout(() => {
     pendingTimers.delete(t);
     fn();
   }, ms);
   pendingTimers.add(t);
   return t;
 }
-
 
 class PaoluPlugin extends Plugin {
 
@@ -257,13 +251,16 @@ class PaoluPlugin extends Plugin {
     }
   }
 
+  private static readonly MAX_FLOOD_WAIT_RETRIES = 3;
+
   /**
    * 高速删除批处理（参考da.ts）
    */
   private async fastDeleteBatch(
     client: TelegramClient,
     chatId: bigInt.BigInteger,
-    messages: Api.Message[]
+    messages: Api.Message[],
+    _retryCount: number = 0
   ): Promise<boolean> {
     try {
       await client.deleteMessages(
@@ -273,11 +270,15 @@ class PaoluPlugin extends Plugin {
       );
       return true;
     } catch (error: any) {
-      // FLOOD_WAIT处理
-      if (error.message?.includes("FLOOD_WAIT")) {
+      // FLOOD_WAIT处理（限制最大重试次数，防止无限递归）
+      if (error.message?.includes("FLOOD_WAIT") && _retryCount < PaoluPlugin.MAX_FLOOD_WAIT_RETRIES) {
         const waitTime = parseInt(error.message.match(/\d+/)?.[0] || "30") * 1000;
         await sleep(waitTime);
-        return this.fastDeleteBatch(client, chatId, messages); // 重试
+        return this.fastDeleteBatch(client, chatId, messages, _retryCount + 1);
+      }
+
+      if (error.message?.includes("FLOOD_WAIT")) {
+        console.warn(`[PAOLU] FLOOD_WAIT 重试已达上限 (${PaoluPlugin.MAX_FLOOD_WAIT_RETRIES} 次)，转为逐个删除`);
       }
       
       // 批量失败，逐个删除
@@ -293,13 +294,12 @@ class PaoluPlugin extends Plugin {
       return false;
     }
   }
-}
-
-
   cleanup(): void {
     for (const timer of pendingTimers) {
       clearTimeout(timer);
     }
     pendingTimers.clear();
   }
+}
+
 export default new PaoluPlugin();

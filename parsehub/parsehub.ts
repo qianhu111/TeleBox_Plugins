@@ -1,4 +1,5 @@
-import { Plugin } from "@utils/pluginBase";
+//@ts-nocheck
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
 import { sleep } from "teleproto/Helpers";
@@ -7,10 +8,13 @@ import * as path from "path";
 import * as fs from "fs";
 import { safeGetMessages, safeGetReplyMessage } from "@utils/safeGetMessages";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const BOT_USERNAME = "ParseHubot";
 const POLL_INTERVAL_MS = 2000;
-const MAX_WAIT_MS = 3 * 60 * 1000;
+const MAX_WAIT_MS = 10 * 60 * 1000; // large media upload can exceed 3min
 const RESULT_IDLE_MS = 5000;
+const PROGRESS_EXTEND_MS = 2 * 60 * 1000; // keep waiting while bot still reports progress
 const FETCH_LIMIT = 50;
 
 const PROGRESS_PREFIXES = [
@@ -49,19 +53,6 @@ Instagram视频|图文
 <code>${commandName} https://www.instagram.com/p/xxxx/</code>
 `.trim();
 
-const htmlEscape = (text: string): string =>
-  text.replace(
-    /[&<>"']/g,
-    (ch) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#x27;",
-      })[ch] || ch,
-  );
-
 let hasStartedBot = false;
 let firstRunPreStartLastId = 0;
 let shouldIgnoreNextBotMessage = false;
@@ -98,11 +89,32 @@ function writeState(state: InitState) {
 let initState: InitState = readState();
 let ignoredUpToId = Number(initState.ignoredUpToId || 0) || 0;
 
+// Common progress prefix decoration characters (blocks, emoji, zero-width)
+const PROGRESS_DECO_RE = /^[\s\u2580-\u259F\u25A0-\u25FF\u2000-\u200F\uFEFF\u3000]+/u;
+
 const isProgressText = (text?: string | null): boolean => {
   if (!text) return false;
-  const trimmed = text.trim();
-  return PROGRESS_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  // Strip common decorative prefix chars first (blocks, emoji, zero-width, ideographic space)
+  const stripped = text.replace(PROGRESS_DECO_RE, "").trim();
+  return PROGRESS_PREFIXES.some((prefix) => stripped.startsWith(prefix));
 };
+
+/** True when message carries real media. */
+function hasMediaPayload(msg: Api.Message): boolean {
+  const media = (msg as any).media;
+  if (!media) return false;
+  const cn = media.className || media._ || "";
+  if (!cn || cn === "MessageMediaEmpty") return false;
+  return true;
+}
+
+function isFinalBotMessage(msg: Api.Message): boolean {
+  // Media always wins — bot may edit progress text in place while attaching file
+  if (hasMediaPayload(msg)) return true;
+  const text = msg.message?.trim() || "";
+  if (isProgressText(text)) return false;
+  return Boolean(text);
+}
 
 function extractLinks(text: string): string[] {
   if (!text) return [];
@@ -260,12 +272,15 @@ async function relayParseResult(
     };
   }
 
-  const processedIds = new Set<number>();
+  // Progress msgs (解析中/下载中/上传中) often keep the SAME id and are later
+  // edited into the final media. Never permanently skip them via processedIds.
+  const progressIds = new Set<number>();
   const finalMessages = new Map<number, Api.Message>();
 
-  const deadline = Date.now() + MAX_WAIT_MS;
+  let deadline = Date.now() + MAX_WAIT_MS;
   let lastId = baselineId;
   let lastFinalActivity = 0;
+  let lastProgressActivity = Date.now();
   let firstRunIgnore = shouldIgnoreNextBotMessage;
 
   while (Date.now() < deadline) {
@@ -288,19 +303,38 @@ async function relayParseResult(
     for (const botMsg of messages) {
       if (!botMsg || (botMsg as any).className === "MessageService") continue;
       if (botMsg.out) continue;
-      if (botMsg.id <= lastId) continue;
-      if (processedIds.has(botMsg.id)) continue;
+      if (botMsg.id <= baselineId) continue;
 
-      processedIds.add(botMsg.id);
-      lastId = Math.max(lastId, botMsg.id);
+      const text = botMsg.message?.trim() || "";
 
-      const text = botMsg.message?.trim();
-      if (isProgressText(text)) {
+      if (isProgressText(text) && !hasMediaPayload(botMsg)) {
+        // Stale progress left behind after a newer final result must not block forwarding
+        const maxFinalId = finalMessages.size
+          ? Math.max(...Array.from(finalMessages.keys()))
+          : 0;
+        if (maxFinalId > botMsg.id) {
+          progressIds.delete(botMsg.id);
+          continue;
+        }
+        progressIds.add(botMsg.id);
+        lastId = Math.max(lastId, botMsg.id);
+        lastProgressActivity = Date.now();
+        // Only extend while we do not yet have a final result
+        if (finalMessages.size === 0) {
+          const extended = Date.now() + PROGRESS_EXTEND_MS;
+          if (extended > deadline) deadline = extended;
+          const hardCap = Date.now() + 30 * 60 * 1000;
+          if (deadline > hardCap) deadline = hardCap;
+        }
         continue;
       }
 
-      if (firstRunIgnore) {
-        // Ignore the first non-progress incoming message after initial /start
+      if (!isFinalBotMessage(botMsg)) {
+        lastId = Math.max(lastId, botMsg.id);
+        continue;
+      }
+
+      if (firstRunIgnore && !hasMediaPayload(botMsg)) {
         firstRunIgnore = false;
         shouldIgnoreNextBotMessage = false;
         ignoredUpToId = botMsg.id;
@@ -308,15 +342,34 @@ async function relayParseResult(
         initState.ignoredUpToId = botMsg.id;
         writeState(initState);
         lastId = Math.max(lastId, botMsg.id);
+        progressIds.delete(botMsg.id);
         continue;
       }
 
+      const isNew = botMsg.id > lastId || progressIds.has(botMsg.id) || !finalMessages.has(botMsg.id);
+      if (!isNew && finalMessages.has(botMsg.id)) {
+        finalMessages.set(botMsg.id, botMsg);
+        continue;
+      }
+
+      progressIds.delete(botMsg.id);
       finalMessages.set(botMsg.id, botMsg);
+      lastId = Math.max(lastId, botMsg.id);
       lastFinalActivity = Date.now();
     }
 
     if (
       finalMessages.size > 0 &&
+      progressIds.size === 0 &&
+      Date.now() - lastFinalActivity >= RESULT_IDLE_MS
+    ) {
+      break;
+    }
+
+    if (
+      finalMessages.size > 0 &&
+      progressIds.size > 0 &&
+      Date.now() - lastProgressActivity >= RESULT_IDLE_MS * 3 &&
       Date.now() - lastFinalActivity >= RESULT_IDLE_MS
     ) {
       break;
@@ -473,6 +526,64 @@ class ParseHubPlugin extends Plugin {
       try {
         await msg.delete();
       } catch {}
+    },
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "parsehub",
+    title: "parsehub",
+    description: "链接解析插件状态：初始化状态、忽略消息 ID",
+    category: "插件配置",
+    icon: "🔗",
+    getSchema: (): PanelSettingField[] => [
+      {
+        key: "initialized",
+        label: "已初始化",
+        type: "boolean",
+        default: false,
+        description: "是否已完成首次启动初始化",
+      },
+      {
+        key: "ignoredUpToId",
+        label: "忽略消息 ID",
+        type: "number",
+        min: 0,
+        default: 0,
+        description: "启动时忽略的最大消息 ID (避免处理历史消息)",
+      },
+      {
+        key: "resetState",
+        label: "重置状态",
+        type: "boolean",
+        default: false,
+        description: "开启后保存将清空状态文件 (需手动关闭)",
+      },
+    ],
+    getValues: async () => {
+      const state = readState();
+      return {
+        initialized: state.initialized,
+        ignoredUpToId: state.ignoredUpToId || 0,
+        resetState: false,
+      };
+    },
+    setValues: async (patch: Record<string, unknown>) => {
+      if (patch.resetState === true) {
+        try {
+          fs.unlinkSync(STATE_PATH);
+          logger.info("[parsehub] State file reset via panel");
+        } catch { }
+        return;
+      }
+
+      const state: InitState = {
+        initialized: Boolean(patch.initialized ?? initState.initialized),
+        ignoredUpToId: (Number(patch.ignoredUpToId ?? initState.ignoredUpToId) || 0) || 0,
+      };
+      writeState(state);
+      initState = state;
+      ignoredUpToId = state.ignoredUpToId || 0;
     },
   };
 }

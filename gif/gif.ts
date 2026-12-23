@@ -1,12 +1,13 @@
+import { openStore, type Store } from "@utils/lowdbStore";
 // 文件名: plugins/gif.ts
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient, getCurrentGeneration } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import fs from "fs";
 import path from "path";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
@@ -14,7 +15,7 @@ const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 interface GifConverterConfig {
   maxFileSize: number; // MB
@@ -57,12 +58,12 @@ class GifConverter {
 
   constructor(client: any) {
     this.client = client;
-    this.tempDir = path.join(process.cwd(), "temp", "gif_converter");
+    this.tempDir = path.join(process.cwd(), "temp", "gif");
   }
 
   public async initialize() {
     // 创建临时目录
-    await createDirectoryInAssets("gif_converter");
+    await createDirectoryInAssets("gif", ["gif_converter"]);
     if (!fs.existsSync(this.tempDir)) {
       fs.mkdirSync(this.tempDir, { recursive: true });
     }
@@ -236,10 +237,14 @@ class GifConverter {
       await this.sendAsSticker(msg, outputFile);
       await statusMsg?.edit({ text: "✅ 贴纸转换完成！" });
       
-      // 延迟删除状态消息
-      setTimeout(() => {
+      // 延迟删除状态消息 (generation-safe)
+      const gen1 = getCurrentGeneration();
+      const t1 = setTimeout(() => {
+        pendingTimers.delete(t1);
+        if (getCurrentGeneration() !== gen1) return;
         statusMsg?.delete().catch(() => {});
       }, 2000);
+      pendingTimers.add(t1);
 
     } finally {
       // 清理临时文件
@@ -264,23 +269,19 @@ class GifConverter {
   }
 
   private async convertWithFFmpeg(inputFile: string, outputFile: string): Promise<void> {
-    // 构建 FFmpeg 命令
-    const ffmpegCmd = [
-      "ffmpeg",
-      "-i", `"${inputFile}"`,
-      "-t", this.config.maxDuration.toString(), // 限制时长
-      "-vf", `scale=${this.config.maxWidth}:${this.config.maxHeight}:force_original_aspect_ratio=decrease`, // 等比缩放
-      "-c:v", "libvpx-vp9", // VP9 编码器
-      "-crf", this.config.quality.toString(), // 质量控制
-      "-b:v", "0", // 使用 CRF 模式
-      "-an", // 移除音频
-      "-f", "webm", // WebM 格式
-      "-y", // 覆盖输出文件
-      `"${outputFile}"`
-    ].join(" ");
-
     try {
-      const { stderr } = await execAsync(ffmpegCmd);
+      await execFileAsync("ffmpeg", [
+        "-i", inputFile,
+        "-t", this.config.maxDuration.toString(),
+        "-vf", `scale=${this.config.maxWidth}:${this.config.maxHeight}:force_original_aspect_ratio=decrease`,
+        "-c:v", "libvpx-vp9",
+        "-crf", this.config.quality.toString(),
+        "-b:v", "0",
+        "-an",
+        "-f", "webm",
+        "-y",
+        outputFile
+      ]);
       
       // 检查输出文件是否存在
       if (!fs.existsSync(outputFile)) {
@@ -302,21 +303,18 @@ class GifConverter {
 
   private async convertWithLowerQuality(inputFile: string, outputFile: string): Promise<void> {
     const lowerQuality = Math.min(31, this.config.quality + 10);
-    const ffmpegCmd = [
-      "ffmpeg",
-      "-i", `"${inputFile}"`,
+    await execFileAsync("ffmpeg", [
+      "-i", inputFile,
       "-t", this.config.maxDuration.toString(),
-      "-vf", `scale=320:320:force_original_aspect_ratio=decrease`, // 更小的分辨率
+      "-vf", "scale=320:320:force_original_aspect_ratio=decrease",
       "-c:v", "libvpx-vp9",
-      "-crf", lowerQuality.toString(), // 更低质量
+      "-crf", lowerQuality.toString(),
       "-b:v", "0",
       "-an",
       "-f", "webm",
       "-y",
-      `"${outputFile}"`
-    ].join(" ");
-
-    await execAsync(ffmpegCmd);
+      outputFile
+    ]);
   }
 
   private async sendAsSticker(originalMsg: Api.Message, stickerFile: string): Promise<void> {
@@ -380,10 +378,14 @@ class GifConverter {
         text: "✅ 成功！贴纸已自动添加到贴纸包并发送。" 
       });
       
-      // 延迟删除状态消息
-      setTimeout(() => {
+      // 延迟删除状态消息 (generation-safe)
+      const gen2 = getCurrentGeneration();
+      const t2 = setTimeout(() => {
+        pendingTimers.delete(t2);
+        if (getCurrentGeneration() !== gen2) return;
         statusMsg.delete().catch(() => {});
       }, 3000);
+      pendingTimers.add(t2);
       
     } catch (error: any) {
       console.error("自动添加贴纸包失败:", error);
@@ -393,9 +395,13 @@ class GifConverter {
       
       // 失败后直接发送贴纸
       await this.sendAsSticker(originalMsg, stickerFile);
-      setTimeout(() => {
+      const gen3 = getCurrentGeneration();
+      const t3 = setTimeout(() => {
+        pendingTimers.delete(t3);
+        if (getCurrentGeneration() !== gen3) return;
         statusMsg.delete().catch(() => {});
       }, 5000);
+      pendingTimers.add(t3);
     }
   }
   
@@ -461,6 +467,9 @@ const gif = async (msg: Api.Message) => {
   await converter.handle(msg);
 };
 
+// Track pending setTimeout handles for safe cleanup on reload
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
 class GifStickerPlugin extends Plugin {
 
   description: string = `GIF 和视频转贴纸插件
@@ -505,6 +514,97 @@ class GifStickerPlugin extends Plugin {
 
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     gif,
+  };
+
+  cleanup(): void {
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
+  }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "gif",
+    title: "gif",
+    description: "视频/GIF 转贴纸配置",
+    category: "插件配置",
+    icon: "🎞️",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "maxFileSize",
+            "label": "最大文件大小 (MB)",
+            "type": "number",
+            "min": 1,
+            "max": 50,
+            "default": 20,
+            "description": "允许转换的最大文件大小"
+      },
+      {
+            "key": "maxDuration",
+            "label": "最大时长 (秒)",
+            "type": "number",
+            "min": 1,
+            "max": 60,
+            "default": 10,
+            "description": "视频/动图的最大时长"
+      },
+      {
+            "key": "maxWidth",
+            "label": "最大宽度",
+            "type": "number",
+            "min": 100,
+            "max": 1920,
+            "default": 512,
+            "description": "输出贴纸的最大宽度"
+      },
+      {
+            "key": "maxHeight",
+            "label": "最大高度",
+            "type": "number",
+            "min": 100,
+            "max": 1920,
+            "default": 512,
+            "description": "输出贴纸的最大高度"
+      },
+      {
+            "key": "quality",
+            "label": "质量 (1-31)",
+            "type": "number",
+            "min": 1,
+            "max": 31,
+            "default": 15,
+            "description": "值越小质量越好，1=最佳"
+      },
+      {
+            "key": "autoAddToStickerPack",
+            "label": "自动加入贴纸包",
+            "type": "boolean",
+            "description": "转换后自动添加到指定贴纸包"
+      },
+      {
+            "key": "defaultStickerPackName",
+            "label": "默认贴纸包名",
+            "type": "string",
+            "description": "自动添加时使用的贴纸包"
+      },
+      {
+            "key": "defaultEmoji",
+            "label": "默认表情",
+            "type": "string",
+            "default": "😀",
+            "description": "贴纸默认关联的表情"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
   };
 }
 

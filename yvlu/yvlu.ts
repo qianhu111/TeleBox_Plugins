@@ -1,21 +1,22 @@
-import { safeGetMe } from "../src/utils/authGuards";
-// YVLU Plugin - 生成文字语录贴纸
 //@ts-nocheck
+import { safeGetMe } from "@utils/authGuards";
+// YVLU Plugin - 生成文字语录贴纸
 import axios from "axios";
 import _ from "lodash";
+import bigInteger from "big-integer";
 import { getPrefixes } from "@utils/pluginManager";
 import { Plugin } from "@utils/pluginBase";
-import { Api } from "teleproto";
+import { Api, utils } from "teleproto";
 import {
   createDirectoryInAssets,
   createDirectoryInTemp,
 } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { reviveEntities } from "@utils/tlRevive";
 import {
   dealCommandPluginWithMessage,
@@ -28,11 +29,285 @@ import { CustomFile } from "teleproto/client/uploads.js";
 import * as zlib from "zlib";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import * as os from "os";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const execFileAsync = promisify(execFile);
 
 const timeout = 60000; // 超时
 const PYTHON_PATH = "python3"; // Python 路径，可修改为 venv 中的路径，如："/path/to/venv/bin/python"
+
+const QUOTE_RPC_TIMEOUT_MS = 20000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+const avatarCache = new Map<string, Buffer | undefined>();
+
+function stableEntityKey(entity: any): string | undefined {
+  const raw = entity?.id ?? entity?.userId ?? entity?.channelId ?? entity?.chatId ?? entity?.accessHash ?? entity;
+  if (!raw) return undefined;
+  try {
+    return typeof raw === "bigint" ? raw.toString() : JSON.stringify(raw, (_, v) => typeof v === "bigint" ? v.toString() : v);
+  } catch (_) {
+    return String(raw);
+  }
+}
+
+async function downloadEntityAvatar(client: any, entity: any): Promise<Buffer | undefined> {
+  if (!client || !entity) return undefined;
+  const key = stableEntityKey(entity);
+  if (key && avatarCache.has(key)) return avatarCache.get(key);
+
+  // Resolve a full entity with photo + accessHash. getSender() may return a
+  // min entity (no accessHash), and we need a full entity for getInputPeer.
+  let fullEntity = entity;
+  try {
+    if (!(entity.accessHash !== undefined && !entity.min) && entity.id) {
+      fullEntity = await withTimeout(client.getEntity(entity), QUOTE_RPC_TIMEOUT_MS, "downloadEntityAvatar.getEntity");
+    }
+  } catch (e: any) {
+    console.warn("yvlu avatar getEntity failed, using raw entity", e?.message || e);
+  }
+
+  const photo = fullEntity?.photo;
+  if (!photo || photo._ === "userProfilePhotoEmpty" || photo._ === "chatPhotoEmpty") {
+    if (key) avatarCache.set(key, undefined);
+    return undefined;
+  }
+
+  const tryDownload = async (isBig: boolean): Promise<Buffer | undefined> => {
+    try {
+      // Bypass the MediaScheduler (which retries 5×15s = 75s on failure) by
+      // using raw upload.GetFile via client.invoke with the photo's DC.
+      // This gives us a single attempt that our withTimeout can actually cap.
+      const inputPeer = client.utils?.getInputPeer ? client.utils.getInputPeer(fullEntity) : (await withTimeout(client.getInputEntity(fullEntity), QUOTE_RPC_TIMEOUT_MS, "downloadEntityAvatar.getInputEntity"));
+      const location = new Api.InputPeerPhotoFileLocation({
+        peer: inputPeer,
+        photoId: photo.photoId,
+        big: isBig,
+      });
+      const dcId = photo.dcId ?? fullEntity?.photo?.dc_id;
+      const result = await withTimeout(
+        client.invoke(
+          new Api.upload.GetFile({
+            location,
+            offset: bigInteger.zero,
+            limit: 512 * 1024,
+            precise: true,
+          }),
+          dcId,
+        ),
+        QUOTE_RPC_TIMEOUT_MS,
+        `downloadEntityAvatar.${isBig ? "big" : "small"}`,
+      ) as { bytes?: unknown };
+      const buffer = result?.bytes;
+      return Buffer.isBuffer(buffer) && buffer.length > 0 ? buffer : undefined;
+    } catch (err: any) {
+      console.warn(`yvlu avatar ${isBig ? "big" : "small"} download failed`, err?.message || err);
+      return undefined;
+    }
+  };
+
+  const [small, big] = await Promise.all([tryDownload(false), tryDownload(true)]);
+  const normalized = small ? await normalizeAvatarBuffer(small) : big ? await normalizeAvatarBuffer(big) : undefined;
+  if (key) avatarCache.set(key, normalized);
+  return normalized;
+}
+
+async function normalizeAvatarBuffer(buffer: Buffer): Promise<Buffer> {
+  try {
+    const sharp = (await import("sharp")).default;
+    return await sharp(buffer)
+      .resize(256, 256, { fit: "cover", position: "centre" })
+      .flatten({ background: { r: 0, g: 0, b: 0 } })
+      .png()
+      .toBuffer();
+  } catch (err: any) {
+    console.warn("yvlu avatar normalize failed", err?.message || err);
+    return buffer.length > 0 ? buffer : undefined;
+  }
+}
+
+async function rawDownloadFile(client: any, location: any, dcId: number | undefined): Promise<Buffer | undefined> {
+  if (!client || !location) return undefined;
+  try {
+    const result = await withTimeout(
+      client.invoke(
+        new Api.upload.GetFile({
+          location,
+          offset: bigInteger.zero,
+          limit: 512 * 1024,
+          precise: true,
+        }),
+        dcId,
+      ),
+      QUOTE_RPC_TIMEOUT_MS,
+      "rawDownloadFile",
+    ) as { bytes?: unknown };
+    const buffer = result?.bytes;
+    return Buffer.isBuffer(buffer) && buffer.length > 0 ? buffer : undefined;
+  } catch (err: any) {
+    console.warn("yvlu rawDownloadFile failed", err?.message || err);
+    return undefined;
+  }
+}
+
+async function downloadMediaBuffer(client: any, target: any): Promise<Buffer | undefined> {
+  if (!client || !target) return undefined;
+  // For small media (thumbnails, static stickers, photos), try raw upload.GetFile first
+  // Fall back to downloadMedia if raw download fails or isn't applicable
+  try {
+    const media = target.media ?? target;
+    // Try to get document/photo info for raw download
+    let doc = media?.document ?? media?.photo;
+    if (doc && doc.id && doc.accessHash) {
+      // Small files: use raw download
+      const isLarge = doc.size && doc.size > 1024 * 1024;
+      if (!isLarge) {
+        const location = new Api.InputDocumentFileLocation({
+          id: doc.id,
+          accessHash: doc.accessHash,
+          fileReference: doc.fileReference,
+          thumbSize: "w",
+        });
+        const rawBuffer = await rawDownloadFile(client, location, doc.dcId);
+        if (rawBuffer) return rawBuffer;
+      }
+    }
+  } catch (err) {
+    console.debug("[yvlu] raw download failed, fallback to downloadMedia:", err?.message || err);
+  }
+  // Fallback to downloadMedia with timeout
+  try {
+    const downloaded = await withTimeout(client.downloadMedia(target, { outputFile: path.join(os.tmpdir(), `yvlu_media_${Date.now()}_${Math.random().toString(16).slice(2)}`) }), QUOTE_RPC_TIMEOUT_MS, "downloadMediaBuffer.downloadMedia");
+    if (Buffer.isBuffer(downloaded)) return downloaded;
+    if (downloaded && typeof downloaded === "string" && fs.existsSync(downloaded)) return fs.readFileSync(downloaded);
+  } catch (err: any) {
+    console.warn("yvlu media download failed", err?.message || err);
+  }
+  return undefined;
+}
+
+// Helper to check if file format needs conversion
+function needsConversion(buffer: Buffer, mimeType: string | undefined): boolean {
+  if (!buffer || !mimeType) return false;
+  return mimeType === "application/x-tgsticker" || // TGS
+    mimeType === "video/mp4" || mimeType === "image/gif" || // GIF/MP4
+    isTgsFormat(buffer) || isMp4Format(buffer) || isWebmFormat(buffer);
+}
+
+async function downloadAndProcessMedia(client: any, message: any): Promise<{ buffer: Buffer; mime: string } | undefined> {
+  if (!message.media) return undefined;
+
+  let mediaTypeForQuote: string | undefined = undefined;
+  const isSticker = message.media instanceof Api.MessageMediaDocument &&
+    message.media.document &&
+    message.media.document.attributes?.some((a: any) => a instanceof Api.DocumentAttributeSticker);
+
+  if (isSticker) mediaTypeForQuote = "sticker";
+  else mediaTypeForQuote = "photo";
+
+  const mimeType = message.media.document?.mimeType;
+  const isTgsSticker = isSticker && mimeType === "application/x-tgsticker";
+  const isGifOrMp4 = mimeType === "video/mp4" || mimeType === "image/gif";
+
+  const buffer = await downloadMediaBuffer(client, message);
+  if (!Buffer.isBuffer(buffer)) return undefined;
+
+  let finalBuffer = buffer;
+  let finalMime = mimeType;
+
+  // Convert TGS to WebM
+  if (isTgsSticker || isTgsFormat(buffer)) {
+    try {
+      const depCheck = await checkTgsDependencies();
+      if (!depCheck.ok) console.error(`[yvlu] ${depCheck.message}`);
+      else {
+        console.log(`[yvlu] 检测到 TGS 贴纸，开始转换为 WebM...`);
+        finalBuffer = await convertTgsToWebm(buffer);
+        finalMime = "video/webm";
+        console.log(`[yvlu] TGS -> WebM 转换成功，大小: ${finalBuffer.length}`);
+      }
+    } catch (convertError) {
+      console.error(`[yvlu] TGS 转换失败:`, convertError);
+    }
+  } else if (isGifOrMp4 || isMp4Format(buffer)) {
+    try {
+      console.log(`[yvlu] 检测到 GIF/MP4，开始转换为 WebM...`);
+      finalBuffer = await convertMp4ToWebm(buffer);
+      finalMime = "video/webm";
+      console.log(`[yvlu] MP4 -> WebM 转换成功，大小: ${finalBuffer.length}`);
+    } catch (convertError) {
+      console.error(`[yvlu] MP4 转换失败:`, convertError);
+    }
+  }
+
+  const mime = finalMime || (mediaTypeForQuote === "sticker" ? "image/webp" : "image/jpeg");
+  console.log(`媒体下载: mimeType=${mimeType}, isTgs=${isTgsSticker}, isGif=${isGifOrMp4}, size=${finalBuffer.length}`);
+  return { buffer: finalBuffer, mime };
+}
+
+async function getPeerEntity(client: any, peer: any): Promise<any | undefined> {
+  if (!client || !peer) return undefined;
+  const key = JSON.stringify(peer, (_, v) => typeof v === "bigint" ? v.toString() : v);
+  try {
+    return await withTimeout(client.getEntity(peer), QUOTE_RPC_TIMEOUT_MS, "getPeerEntity.getEntity");
+  } catch (_) {
+    try {
+      return await withTimeout(client.getInputEntity(peer), QUOTE_RPC_TIMEOUT_MS, "getPeerEntity.getInputEntity");
+    } catch (_) {
+      return undefined;
+    }
+  }
+}
+
+async function ensureFullEntity(client: any, entity: any): Promise<any> {
+  if (!entity || !client) return entity;
+  // If entity has an id but no emojiStatus at all, it may be incomplete
+  if (entity.id && entity.emojiStatus === undefined && entity.emoji_status === undefined) {
+    try {
+      const full = await withTimeout(client.getEntity(entity), QUOTE_RPC_TIMEOUT_MS, "ensureFullEntity");
+      return full || entity;
+    } catch { return entity; }
+  }
+  return entity;
+}
+
+async function senderEntity(msg: any): Promise<any | undefined> {
+  const peer = (msg as any).senderId ?? (msg as any).fromId;
+  const key = peer ? `sender:${stableEntityKey(peer)}` : undefined;
+  try {
+    const sender = await withTimeout((msg as any).getSender?.(), QUOTE_RPC_TIMEOUT_MS, "senderEntity.getSender");
+    if (sender) {
+      if (key) { /* cache if needed */ }
+      return sender;
+    }
+  } catch (err) {
+    console.debug("[yvlu] getSender failed:", err?.message || err);
+  }
+  const entity = await getPeerEntity((msg as any).client, peer);
+  return entity;
+}
+
+function emojiStatusIdFromEntity(entity: any): string | undefined {
+  const status = entity?.emojiStatus ?? entity?.emoji_status;
+  if (!status) return undefined;
+  if (typeof status !== "object") {
+    const id = status?.value ?? status;
+    return id ? String(id) : undefined;
+  }
+  const documentId = status.documentId ?? status.document_id ?? status.customEmojiId ?? status.custom_emoji_id ?? status.id;
+  if (!documentId) return undefined;
+  return String(documentId);
+}
 
 const hashCode = (s: any) => {
   const l = s.length;
@@ -271,15 +546,6 @@ function getWebPDimensions(imageBuffer: any): {
   }
 }
 
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#x27;",
-  }[m] || m));
-
 const codeTag = (text: string): string => `<code>${htmlEscape(text)}</code>`;
 
 const getPeerNumericId = (peer?: Api.TypePeer): number | undefined => {
@@ -345,21 +611,43 @@ const pluginName = "yvlu";
 
 const commandName = `${mainPrefix}${pluginName}`;
 
-const help_text = `
-- 不包含回复
-使用 <code>${commandName} [消息数]</code> 回复一条消息(支持选择部分引用回复) ⚠️ 不得超过 5 条
-
-- 包含回复
-使用 <code>${commandName} r [消息数]</code> 回复一条消息(支持选择部分引用回复) ⚠️ 不得超过 5 条
-
-
-- 保存贴纸/图片到贴纸包
-使用 <code>${commandName} s</code> 回复一张贴纸或图片,将其保存到配置的贴纸包中
-
-- 配置管理
-使用 <code>${commandName} config</code> 查看当前配置
-使用 <code>${commandName} config sticker 贴纸包名称</code> 设置贴纸包名称
-`;
+// 完整 helptext 单段进 description；标题外露，板块正文用可折叠 blockquote
+// 标签与正文之间禁止换行：<blockquote expandable>内容</blockquote>
+const helpFold = (title: string, body: string) =>
+  `${title}\n<blockquote expandable>${body}</blockquote>`;
+const help_text = [
+  helpFold(
+    `- 不包含回复`,
+    `使用 <code>${commandName} [消息数]</code> 回复一条消息(支持选择部分引用回复) ⚠️ 不得超过 5 条`,
+  ),
+  ``,
+  helpFold(
+    `- 包含回复`,
+    `使用 <code>${commandName} r [消息数]</code> 回复一条消息(支持选择部分引用回复) ⚠️ 不得超过 5 条`,
+  ),
+  ``,
+  helpFold(
+    `- 输出格式（默认 webp 贴纸）`,
+    [
+      `使用 <code>${commandName} webp</code> - 静态 WebP 贴纸`,
+      `使用 <code>${commandName} image</code> - 背景大图 (PNG)`,
+      `使用 <code>${commandName} stories</code> - 故事模式 (720×1280 PNG)`,
+    ].join("\n"),
+  ),
+  ``,
+  helpFold(
+    `- 保存贴纸/图片到贴纸包`,
+    `使用 <code>${commandName} s</code> 回复一张贴纸或图片,将其保存到配置的贴纸包中`,
+  ),
+  ``,
+  helpFold(
+    `- 配置管理`,
+    [
+      `使用 <code>${commandName} config</code> 查看当前配置`,
+      `使用 <code>${commandName} config sticker 贴纸包名称</code> 设置贴纸包名称`,
+    ].join("\n"),
+  ),
+].join("\n");
 
 // 转换Telegram消息实体为quote-api格式
 function convertEntities(entities: Api.TypeMessageEntity[]): any[] {
@@ -427,6 +715,112 @@ function convertEntities(entities: Api.TypeMessageEntity[]): any[] {
   });
 }
 
+// ======== quote-api 高级字段辅助函数 ========
+
+function getDocumentAttributes(msg: Api.Message): any[] {
+  const doc = (msg as any).document ?? (msg as any).media?.document;
+  return doc?.attributes || [];
+}
+
+function audioAttribute(msg: Api.Message): any | undefined {
+  return getDocumentAttributes(msg).find((a: any) => (a.className || a.constructor?.name || "").includes("Audio"));
+}
+
+function voiceWaveform(msg: Api.Message): number[] | undefined {
+  const attr = audioAttribute(msg);
+  const raw = attr?.waveform;
+  if (!raw) return undefined;
+  let arr: number[];
+  if (Array.isArray(raw)) arr = raw.map((x: any) => Number(x) || 0);
+  else if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) arr = Array.from(raw as Uint8Array).map((x) => Number(x) || 0);
+  else return undefined;
+  if (!arr.length) return undefined;
+  return arr.map((x) => Math.max(0, Math.min(31, x)));
+}
+
+function getMediaKind(msg: Api.Message): string | undefined {
+  const media: any = (msg as any).media;
+  if (!media) return undefined;
+  const cls = media.className || media.constructor?.name || "";
+  const attrs = getDocumentAttributes(msg);
+  if (attrs.some((a: any) => (a.className || "").includes("Sticker"))) return "sticker";
+  if (attrs.some((a: any) => (a.className || "").includes("Animated")) || cls.includes("Dice")) return "animation";
+  if (attrs.some((a: any) => (a.className || "").includes("Audio") && a.voice)) return "voice";
+  if (attrs.some((a: any) => (a.className || "").includes("Audio"))) return "audio";
+  if (attrs.some((a: any) => (a.className || "").includes("Video") && a.roundMessage)) return "round";
+  if (attrs.some((a: any) => (a.className || "").includes("Video"))) return "video";
+  if (cls.includes("Photo")) return "photo";
+  if (cls.includes("Geo")) return "location";
+  if (cls.includes("Venue")) return "venue";
+  if (cls.includes("Contact")) return "contact";
+  if (cls.includes("Poll")) return "poll";
+  if (cls.includes("Document")) return "document";
+  return "media";
+}
+
+async function forwardedSource(msg: Api.Message): Promise<{ peer?: any; entity?: any; name?: string; anonymous: boolean } | undefined> {
+  const fwd: any = (msg as any).fwdFrom || (msg as any).fwd_from;
+  if (!fwd) return undefined;
+  const client: any = (msg as any).client;
+  const headerName = fwd.fromName || fwd.savedFromName || fwd.postAuthor || "";
+  // Try fromId peer resolution
+  const peer = fwd.fromId || fwd.savedFromId || fwd.savedFromPeer;
+  if (peer) {
+    try {
+      const entity = await withTimeout(client.getEntity(peer), QUOTE_RPC_TIMEOUT_MS, "forwardedSource.getEntity");
+      const name = (entity as any)?.firstName || (entity as any)?.title || (entity as any)?.name || headerName || "Forwarded";
+      return { peer, entity, name, anonymous: false };
+    } catch (err) {
+    console.debug("[yvlu] forwardedSource getEntity failed:", err?.message || err);
+  }
+  }
+  if (headerName) return { name: headerName, anonymous: true };
+  return { anonymous: true };
+}
+
+async function senderRankInChat(msg: Api.Message, entity: any): Promise<string | undefined> {
+  if (!entity?.accessHash) return undefined;
+  try {
+    const client: any = (msg as any).client ?? await getGlobalClient().catch(() => null);
+    if (!client) return undefined;
+    const chatPeer = (msg as any).peerId ?? (msg as any).chatId ?? (msg as any).inputChat;
+    const inputUser = new Api.InputUser({ userId: entity.id, accessHash: entity.accessHash });
+    const result = await withTimeout(
+      client.invoke(new Api.channels.GetParticipant({ channel: chatPeer, participant: inputUser })),
+      QUOTE_RPC_TIMEOUT_MS, "senderRank.channels.getParticipant",
+    );
+    return (result as any)?.participant?.rank?.trim() || undefined;
+  } catch { return undefined; }
+}
+
+const QUOTE_API_URL = "https://quote-api-enhanced.zhetengsha.eu.org/generate.webp";
+const QUOTE_API_HEADERS = {
+  "Content-Type": "application/json",
+  "User-Agent": "TeleBox/0.2.1",
+};
+
+function detectQuoteImageExt(buffer: Buffer): "webp" | "png" | "webm" {
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) return "webp";
+  if (
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  ) return "png";
+  // WebM (EBML header)
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3
+  ) return "webm";
+  const preview = buffer.subarray(0, 120).toString("utf8").replace(/\s+/g, " ").trim();
+  throw new Error(`quote-api 返回了非图片/视频数据${preview ? `：${preview.slice(0, 100)}` : ""}`);
+}
+
 // 调用quote-api生成语录
 async function generateQuote(
   quoteData: any,
@@ -434,52 +828,26 @@ async function generateQuote(
   try {
     const response = await axios({
       method: "post",
+      url: QUOTE_API_URL,
+      headers: QUOTE_API_HEADERS,
       timeout,
       data: quoteData,
       responseType: "arraybuffer",
-      ...JSON.parse(
-        Buffer.from(
-          "eyJ1cmwiOiJodHRwczovL3F1b3RlLWFwaS1lbmhhbmNlZC56aGV0ZW5nc2hhLmV1Lm9yZy9nZW5lcmF0ZS53ZWJwIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIiwiVXNlci1BZ2VudCI6IlRlbGVCb3gvMC4yLjEifX0=",
-          "base64",
-        ).toString("utf-8"),
-      ),
+      transformResponse: [(data) => data],
+      validateStatus: () => true,
     });
 
     console.log("quote-api响应状态:", response.status);
-
-    // // 检查响应格式
-    // if (!response.data.ok || !response.data.result) {
-    //   throw new Error("API响应格式错误，缺少result字段");
-    // }
-
-    // if (!response.data.result.image) {
-    //   throw new Error("API响应中缺少image字段");
-    // }
-
-    // let imageBuffer: Buffer;
-
-    // // 如果image是base64字符串，需要解码
-    // if (typeof response.data.result.image === "string") {
-    //   // 移除可能的data URL前缀
-    //   const base64Data = response.data.result.image.replace(
-    //     /^data:image\/[a-z]+;base64,/,
-    //     ""
-    //   );
-    //   imageBuffer = Buffer.from(base64Data, "base64");
-    // } else if (Buffer.isBuffer(response.data.result.image)) {
-    //   imageBuffer = response.data.result.image;
-    // } else {
-    //   throw new Error("不支持的图片数据格式");
-    // }
-
-    // console.log("解码后图片数据长度:", imageBuffer.length);
-
-    // 推断返回图片格式：
-    // - 当 type === 'quote' 且 format === 'webp' 时，后端会生成 webp 贴纸（但 JSON 下没有 ext 字段）
-    // - 当 type === 'image' 时，后端最终输出的是 png（带背景的图片）
-    // const outExt = quoteData?.type === "quote" ? "webp" : "png";
-    // return { buffer: imageBuffer, ext: outExt };
-    return { buffer: response.data, ext: "webp" };
+    const imageBuffer = Buffer.from(response.data);
+    if (response.status < 200 || response.status >= 300) {
+      const detail = imageBuffer.subarray(0, 160).toString("utf8").replace(/\s+/g, " ").trim();
+      throw new Error(`quote-api HTTP ${response.status}${detail ? `：${detail.slice(0, 120)}` : ""}`);
+    }
+    const contentType = String(response.headers["content-type"] || "").toLowerCase();
+    if (!contentType.startsWith("image/") && !contentType.startsWith("video/") && contentType !== "application/octet-stream") {
+      throw new Error(`quote-api 返回类型异常：${contentType || "unknown"}`);
+    }
+    return { buffer: imageBuffer, ext: detectQuoteImageExt(imageBuffer) };
   } catch (error) {
     if (axios.isAxiosError(error)) {
       console.error(`quote-api请求失败:`, {
@@ -568,6 +936,7 @@ class YvluPlugin extends Plugin {
       let r = false;
       let valid = false;
       let saveToSet = false;
+      let outputFormat: string | undefined = undefined; // webp / image / stories
 
       // 处理配置命令
       if (args[1] === "config") {
@@ -580,10 +949,19 @@ class YvluPlugin extends Plugin {
         valid = true;
       } else if (args[1] === "r") {
         r = true;
-        count = parseInt(args[2]) || 1;
+        if (["webp", "image", "png", "stories"].includes(args[2])) {
+          outputFormat = args[2] === "png" ? "image" : args[2];
+          count = parseInt(args[3]) || 1;
+        } else {
+          count = parseInt(args[2]) || 1;
+        }
         valid = true;
       } else if (args[1] === "s") {
         saveToSet = true;
+        valid = true;
+      } else if (["webp", "image", "png", "stories"].includes(args[1])) {
+        outputFormat = args[1] === "png" ? "image" : args[1];
+        count = parseInt(args[2]) || 1;
         valid = true;
       }
 
@@ -606,15 +984,26 @@ class YvluPlugin extends Plugin {
         try {
           const client = await getGlobalClient();
 
-          const messages = await safeGetMessages(msg.client, replied.peerId, {
-            offsetId: replied!.id - 1,
-            limit: count,
-            reverse: true,
-          });
+          // teleproto reverse=true 会把 offsetId+1，所以要用 replied.id-1 才能包含被回复消息
+          // count=1 时直接用 replied，避免 history 扫描偏移
+          let messages: any[];
+          if (count <= 1) {
+            messages = [replied];
+          } else {
+            messages = await safeGetMessages(msg.client, replied.peerId, {
+              offsetId: replied!.id - 1,
+              limit: count,
+              reverse: true,
+            });
+          }
 
           if (!messages || messages.length === 0) {
             await msg.edit({ text: "未找到消息" });
             return;
+          }
+          // 兜底：history 结果若不含被回复消息，强制插入到开头
+          if (!messages.some((m: any) => Number(m?.id) === Number(replied.id))) {
+            messages = [replied, ...messages].slice(0, count);
           }
 
           const items = [] as any[];
@@ -674,6 +1063,9 @@ class YvluPlugin extends Plugin {
               return;
             }
 
+            // Ensure we have a full entity (forwarding senders may be incomplete)
+            sender = await ensureFullEntity(client, sender);
+
             // 准备用户数据
             const userId = (sender as any).id?.toString();
             const name = (sender as any).name || "";
@@ -681,8 +1073,12 @@ class YvluPlugin extends Plugin {
               (sender as any).firstName || (sender as any).title || "";
             const lastName = (sender as any).lastName || "";
             const username = (sender as any).username || "";
+            // teleproto may expose emojiStatus.documentId as big-int-like; also try nested raw
             const emojiStatus =
-              (sender as any).emojiStatus?.documentId?.toString() || null;
+              emojiStatusIdFromEntity(sender) ||
+              (sender as any).emojiStatus?.documentId?.toString?.() ||
+              (sender as any).emoji_status?.documentId?.toString?.() ||
+              null;
 
             // 生成用户唯一标识符：优先使用 userId，如果没有则使用名称的 hashCode
             const currentUserIdentifier =
@@ -699,16 +1095,11 @@ class YvluPlugin extends Plugin {
             let photo: { url: string } | undefined = undefined;
             if (shouldShowAvatar) {
               try {
-                const buffer = await client.downloadProfilePhoto(
-                  sender as any,
-                  {
-                    isBig: false,
-                  },
-                );
+                const buffer = await downloadEntityAvatar(client, sender);
                 if (Buffer.isBuffer(buffer) && buffer.length > 0) {
                   const base64 = buffer.toString("base64");
                   photo = {
-                    url: `data:image/jpeg;base64,${base64}`,
+                    url: `data:image/png;base64,${base64}`,
                   };
                 } else {
                   console.warn("下载的头像数据无效或用户无头像");
@@ -716,6 +1107,8 @@ class YvluPlugin extends Plugin {
               } catch (e) {
                 console.warn("下载用户头像失败", e);
               }
+              // 远程 quote-api 的 emoji_status 只接受纯字符串 ID，由远端自行拉表情。
+              // 本地无需预下载 customEmojiBuffer。
             }
 
             if (i === 0) {
@@ -815,105 +1208,18 @@ class YvluPlugin extends Plugin {
             }
 
             let media: { url: string } | undefined = undefined;
-            try {
-              if (message.media) {
-                let mediaTypeForQuote: string | undefined = undefined;
+                        try {
+                          const mediaResult = await downloadAndProcessMedia(client, message);
+                          if (mediaResult) {
+                            const base64 = mediaResult.buffer.toString("base64");
+                            media = { url: `data:${mediaResult.mime};base64,${base64}` };
+                          }
+                        } catch (e) {
+                          console.error("下载媒体失败", e);
+                        }
 
-                // 判断是否为贴纸
-                const isSticker =
-                  message.media instanceof Api.MessageMediaDocument &&
-                  (message.media as Api.MessageMediaDocument).document &&
-                  (
-                    (message.media as Api.MessageMediaDocument).document as any
-                  ).attributes?.some(
-                    (a: any) => a instanceof Api.DocumentAttributeSticker,
-                  );
-
-                if (isSticker) {
-                  mediaTypeForQuote = "sticker";
-                } else {
-                  mediaTypeForQuote = "photo";
-                }
-
-                const mimeType = (message.media as any).document?.mimeType;
-
-                // 检测是否为 TGS 动态贴纸
-                const isTgsSticker =
-                  isSticker && mimeType === "application/x-tgsticker";
-
-                // 检测是否为 GIF/MP4 (Telegram 的 GIF 实际是 mp4)
-                const isGifOrMp4 =
-                  mimeType === "video/mp4" || mimeType === "image/gif";
-
-                // 检测是否为动态内容（需要下载原文件，不用缩略图）
-                const isAnimatedContent =
-                  (isSticker &&
-                    (mimeType === "video/webm" || // 视频贴纸
-                      mimeType === "image/webp" || // 可能是动态WebP
-                      isTgsSticker)) || // TGS 动态贴纸
-                  isGifOrMp4; // GIF/MP4
-
-                const buffer = await (message as any).downloadMedia({
-                  // 动态内容不使用缩略图，下载原始文件
-                  ...(isAnimatedContent ? {} : { thumb: 1 }),
-                });
-                if (Buffer.isBuffer(buffer)) {
-                  let finalBuffer = buffer;
-                  let finalMime = mimeType;
-
-                  // 如果是 TGS 格式，转换为 WebM
-                  if (isTgsSticker || isTgsFormat(buffer)) {
-                    try {
-                      const depCheck = await checkTgsDependencies();
-                      if (!depCheck.ok) {
-                        console.error(`[yvlu] ${depCheck.message}`);
-                      } else {
-                        console.log(
-                          `[yvlu] 检测到 TGS 贴纸，开始转换为 WebM...`,
-                        );
-                        finalBuffer = await convertTgsToWebm(buffer);
-                        finalMime = "video/webm";
-                        console.log(
-                          `[yvlu] TGS -> WebM 转换成功，大小: ${finalBuffer.length}`,
-                        );
-                      }
-                    } catch (convertError) {
-                      console.error(`[yvlu] TGS 转换失败:`, convertError);
-                    }
-                  }
-                  // 如果是 MP4/GIF，转换为 WebM
-                  else if (isGifOrMp4 || isMp4Format(buffer)) {
-                    try {
-                      console.log(`[yvlu] 检测到 GIF/MP4，开始转换为 WebM...`);
-                      finalBuffer = await convertMp4ToWebm(buffer);
-                      finalMime = "video/webm";
-                      console.log(
-                        `[yvlu] MP4 -> WebM 转换成功，大小: ${finalBuffer.length}`,
-                      );
-                    } catch (convertError) {
-                      console.error(`[yvlu] MP4 转换失败:`, convertError);
-                      // 转换失败时保持原格式
-                    }
-                  }
-
-                  // 使用实际的 mimeType
-                  const mime =
-                    finalMime ||
-                    (mediaTypeForQuote === "sticker"
-                      ? "image/webp"
-                      : "image/jpeg");
-                  const base64 = finalBuffer.toString("base64");
-                  media = { url: `data:${mime};base64,${base64}` };
-                  console.log(
-                    `媒体下载: mimeType=${mimeType}, isAnimated=${isAnimatedContent}, isTgs=${isTgsSticker}, isGif=${isGifOrMp4}, size=${finalBuffer.length}`,
-                  );
-                }
-              }
-            } catch (e) {
-              console.error("下载媒体失败", e);
-            }
-
-            items.push({
+            // 构建高级消息对象（quote-api 全字段）
+            const msgItem: any = {
               from: {
                 id: userId
                   ? parseInt(userId)
@@ -926,16 +1232,65 @@ class YvluPlugin extends Plugin {
                 username:
                   photo && shouldShowAvatar ? username || undefined : undefined,
                 photo,
-                emoji_status: shouldShowAvatar
-                  ? emojiStatus || undefined
+                emoji_status: shouldShowAvatar && emojiStatus
+                  ? String(emojiStatus)
                   : undefined,
               },
               text: message.message || "",
               entities: entities,
               avatar: shouldShowAvatar,
-              media,
               ...(replyBlock ? { replyMessage: replyBlock } : {}),
-            });
+            };
+
+            // === quote-api glass 字段：voice / document / audio / forward / senderTag / mediaType / mediaDuration ===
+
+            // 媒体
+            if (media) msgItem.media = media;
+
+            // 转发行标签
+            if ((message as any).fwdFrom) {
+              const fwdInfo = await forwardedSource(message).catch(() => undefined);
+              if (fwdInfo?.name) {
+                msgItem.forward = { label: fwdInfo.name };
+              }
+            }
+
+            // 管理员标签
+            if (sender && sender.accessHash) {
+              const tag = await senderRankInChat(message, sender).catch(() => undefined);
+              if (tag) msgItem.senderTag = tag;
+            }
+
+            // 媒体类型高级字段
+            const mediaObj = (message as any).media;
+            if (mediaObj) {
+              const kind = getMediaKind(message);
+              if (kind === "voice") {
+                const waveform = voiceWaveform(message);
+                const attr = audioAttribute(message);
+                const duration = Number(attr?.duration ?? attr?.voiceDuration ?? 0) || undefined;
+                if (waveform) msgItem.voice = { waveform, ...(duration !== undefined ? { duration } : {}) };
+              } else if (kind === "document") {
+                const doc = (message as any).document ?? (message as any).media?.document;
+                const fn = doc?.attributes?.find((a: any) => a.className?.includes?.("Filename") || a.constructor?.name?.includes?.("Filename"));
+                const name = String(fn?.fileName || fn?.file_name || "file");
+                msgItem.document = { file_name: name };
+              } else if (kind === "audio") {
+                const attr = audioAttribute(message);
+                const title = attr?.title || attr?.fileName || attr?.file_name || "Audio";
+                const performer = attr?.performer || attr?.artist;
+                const duration = Number(attr?.duration ?? 0) || undefined;
+                msgItem.audio = { title, ...(performer ? { performer } : {}), ...(duration !== undefined ? { duration } : {}) };
+              } else if (kind === "video" || kind === "animation" || kind === "round") {
+                // 如果有 mediaCanvas（预先下载的媒体），标记 type/duration
+                const attr = getDocumentAttributes(message).find((a: any) => a.className?.includes?.("Video") || a.constructor?.name?.includes?.("Video"));
+                const mediaDuration = Number(attr?.duration ?? 0) || undefined;
+                msgItem.mediaType = kind === "animation" ? "gif" : kind === "round" ? "video" : kind;
+                if (mediaDuration) msgItem.mediaDuration = mediaDuration;
+              }
+            }
+
+            items.push(msgItem);
           }
 
           const quoteData = {
@@ -948,6 +1303,19 @@ class YvluPlugin extends Plugin {
             emojiBrand: "apple",
             messages: items,
           };
+          // 支持动态输出格式（通过参数控制）
+          if (outputFormat === "stories") {
+            quoteData.type = "stories";
+            quoteData.format = "png";
+            quoteData.width = 360;
+            quoteData.height = 640;
+          } else if (outputFormat === "image") {
+            quoteData.type = "image";
+            quoteData.format = "png";
+          } else if (outputFormat === "webp") {
+            quoteData.type = "quote";
+            quoteData.format = "webp";
+          }
           // 生成语录贴纸（webp）
           const quoteResult = await generateQuote(quoteData);
           const imageBuffer = quoteResult.buffer;
@@ -1012,36 +1380,40 @@ class YvluPlugin extends Plugin {
                 } catch (e) {}
               }
             } else {
-              // webp/png 格式：发送为静态贴纸
               const file = new CustomFile(
-                `sticker.${imageExt}`,
+                `quote.${imageExt}`,
                 imageBuffer.length,
                 "",
                 imageBuffer,
               );
 
-              const stickerAttr = new Api.DocumentAttributeSticker({
-                alt: "📝",
-                stickerset: new Api.InputStickerSetEmpty(),
-              });
-
-              const imageSizeAttr = new Api.DocumentAttributeImageSize({
-                w: dimensions.width,
-                h: dimensions.height,
-              });
-
-              const filenameAttr = new Api.DocumentAttributeFilename({
-                fileName: `sticker.${imageExt}`,
-              });
-
-              await client.sendFile(msg.peerId, {
-                file,
-                forceDocument: false,
-                attributes: [stickerAttr, imageSizeAttr, filenameAttr],
-                replyTo: replied?.id,
-              });
-
-              console.log("[yvlu] 静态贴纸发送成功");
+              if (imageExt === "webp") {
+                const stickerAttr = new Api.DocumentAttributeSticker({
+                  alt: "📝",
+                  stickerset: new Api.InputStickerSetEmpty(),
+                });
+                const imageSizeAttr = new Api.DocumentAttributeImageSize({
+                  w: dimensions.width,
+                  h: dimensions.height,
+                });
+                const filenameAttr = new Api.DocumentAttributeFilename({
+                  fileName: "quote.webp",
+                });
+                await client.sendFile(msg.peerId, {
+                  file,
+                  forceDocument: false,
+                  attributes: [stickerAttr, imageSizeAttr, filenameAttr],
+                  replyTo: replied?.id,
+                });
+                console.log("[yvlu] 静态贴纸发送成功");
+              } else {
+                await client.sendFile(msg.peerId, {
+                  file,
+                  forceDocument: false,
+                  replyTo: replied?.id,
+                });
+                console.log("[yvlu] PNG 图片发送成功");
+              }
             }
 
             console.log("[yvlu] 文件发送成功");
@@ -1087,7 +1459,6 @@ ${
 
 <b>配置文件路径:</b>
 ${codeTag(this.configPath)}
-
 
 <b>可用配置命令:</b>
 <code>${commandName} config sticker 贴纸包名称</code> - 设置贴纸包名称
@@ -1311,7 +1682,7 @@ ${codeTag(this.configPath)}
       if (isPhoto) {
         try {
           // 下载图片
-          const buffer = await replied.downloadMedia();
+          const buffer = await downloadMediaBuffer(client, replied);
           if (!Buffer.isBuffer(buffer)) {
             await msg.edit({ text: "❌ 下载图片失败" });
             return;
@@ -1390,7 +1761,7 @@ ${codeTag(this.configPath)}
         }
       } else if (isPhoto) {
         // 下载图片
-        const buffer = await replied.downloadMedia();
+        const buffer = await downloadMediaBuffer(client, replied);
         if (!Buffer.isBuffer(buffer)) {
           await msg.edit({ text: "❌ 下载图片失败" });
           return;

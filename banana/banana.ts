@@ -1,17 +1,17 @@
 import axios from "axios";
 import path from "path";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
-import { Plugin } from "@utils/pluginBase";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
 
 interface BananaConfig {
   apiKey: string;
@@ -30,27 +30,14 @@ const CONFIG_DEFAULTS: BananaConfig = {
 
 const help_text =
   "🎯 <b>Nano-Banana 图像编辑插件</b>\n" +
-  "• 回复图片并附带 <code>${mainPrefix}banana 提示词</code> 调用 Gemini Nano-Banana 修改图像\n" +
-  "• <code>${mainPrefix}banana key ＜密钥＞</code> 配置 Gemini API Key\n" +
-  "• <code>${mainPrefix}banana limit ＜数值/MB＞</code> 调整图片大小上限（默认 10MB，可用 default 重置）\n" +
+  `• 回复图片并附带 <code>${mainPrefix}banana 提示词</code> 调用 Gemini Nano-Banana 修改图像\n` +
+  `• <code>${mainPrefix}banana key ＜密钥＞</code> 配置 Gemini API Key\n` +
+  `• <code>${mainPrefix}banana limit ＜数值/MB＞</code> 调整图片大小上限（默认 10MB，可用 default 重置）\n` +
   "• 使用 ";
 
 const dataDir = createDirectoryInAssets("banana");
 const configPath = path.join(dataDir, "config.json");
-let dbPromise: Promise<Low<BananaConfig>> | null = null;
-
-const htmlEscape = (input: string): string =>
-  input.replace(
-    /[&<>"']/g,
-    (ch) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#x27;",
-      })[ch] || ch,
-  );
+let dbPromise: Promise<Store<BananaConfig>> | null = null;
 
 const formatBytes = (bytes: number): string => {
   if (bytes >= 1024 * 1024) {
@@ -100,9 +87,9 @@ function estimateMediaSizeBytes(message: Api.Message): number {
   return 0;
 }
 
-async function getDb(): Promise<Low<BananaConfig>> {
+async function getDb(): Promise<Store<BananaConfig>> {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<BananaConfig>(configPath, {
+    dbPromise = openStore<BananaConfig>(configPath, {
       ...CONFIG_DEFAULTS,
     });
   }
@@ -214,7 +201,7 @@ async function handleConfig(
     case "key": {
       if (!subValue) {
         await msg.edit({
-          text: "❌ 请提供 Gemini API Key，例如 `${mainPrefix}banana key AIza...`",
+          text: `❌ 请提供 Gemini API Key，例如 \`${mainPrefix}banana key AIza...\``,
         });
         return;
       }
@@ -295,7 +282,7 @@ async function handleImageEdit(
   const apiKey = (await getConfigValue("apiKey")).trim();
   if (!apiKey) {
     await msg.edit({
-      text: "❌ 未配置 Gemini API Key，请先执行 `${mainPrefix}banana key <密钥>`",
+      text: `❌ 未配置 Gemini API Key，请先执行 \`${mainPrefix}banana key <密钥>\``,
     });
     return;
   }
@@ -303,7 +290,7 @@ async function handleImageEdit(
   const prompt = promptText.trim();
   if (!prompt) {
     await msg.edit({
-      text: "❌ 请在命令后提供提示词，例如 `${mainPrefix}banana 把猫换成骑士盔甲`",
+      text: `❌ 请在命令后提供提示词，例如 \`${mainPrefix}banana 把猫换成骑士盔甲\``,
     });
     return;
   }
@@ -515,6 +502,42 @@ class BananaPlugin extends Plugin {
   description: string = `Nano-Banana 图像编辑插件\n\n${help_text}`;
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     banana: handleBananaCommand,
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "banana",
+    title: "banana",
+    description: "香蕉贴纸 API 配置",
+    category: "插件配置",
+    icon: "🍌",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "apiKey",
+            "label": "API 密钥",
+            "type": "password",
+            "secret": true,
+            "description": "香蕉贴纸 API 密钥"
+      },
+      {
+            "key": "maxBytes",
+            "label": "最大文件大小 (字节)",
+            "type": "number",
+            "min": 1024,
+            "max": 52428800,
+            "default": 10485760,
+            "description": "单文件大小上限，默认 10MB（10485760 字节）"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
   };
 }
 

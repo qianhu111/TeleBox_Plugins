@@ -10,6 +10,8 @@ import axios from "axios";
 import { exec } from "child_process";
 import { promisify } from "util";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const execAsync = promisify(exec);
 
 // 获取命令前缀
@@ -36,12 +38,6 @@ class SystemExecutor {
  }
 
 // HTML转义（每个插件必须实现）
-const htmlEscape = (text: string): string =>
-  String(text).replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 常量配置
 const DEFAULT_PORT = 40000;
 const WARP_CONFIG_FILE = "/etc/wireguard/warp-account.conf";
@@ -98,7 +94,6 @@ class AccountManager {
     }
   }
 }
-
 
 // wireproxy 管理
 class WireproxyManager {
@@ -374,7 +369,6 @@ WantedBy=multi-user.target`;
         throw new Error(restartResult.error);
       }
 
-
       return "✅ WireProxy 已重启，IP 已更换";
     } catch (e: any) {
       return `❌ 重启失败: ${htmlEscape(e?.message || e)}`;
@@ -471,7 +465,6 @@ WantedBy=multi-user.target`;
 // 帮助文本
 const helpText = `⚡ <b>WARP 管理面板</b>
 
-
 <b>主要方案 (二选一)</b>
   <b>1. WireProxy (Socks5 代理)</b>
     <code>${htmlEscape(mainPrefix)}warp w [端口]</code> - 安装并启动 (与 Iptables 方案互斥)
@@ -560,7 +553,7 @@ class WarpPlugin extends Plugin {
       // 检查 WireProxy 是否运行
       const svcCheck = await SystemExecutor.run("systemctl is-active wireproxy");
       if (!svcCheck.success || svcCheck.output !== "active") {
-        return "❌ WireProxy 未运行。请先使用 <code>${htmlEscape(mainPrefix)}warp w</code> 启动 WireProxy。";
+        return `❌ WireProxy 未运行。请先使用 <code>${htmlEscape(mainPrefix)}warp w</code> 启动 WireProxy。`;
       }
 
       // 获取当前端口
@@ -678,7 +671,7 @@ class WarpPlugin extends Plugin {
       // 检查 WireProxy 是否运行
       const svcCheck = await SystemExecutor.run("systemctl is-active wireproxy");
       if (!svcCheck.success || svcCheck.output !== "active") {
-        return "❌ WireProxy 未运行。请先使用 <code>${htmlEscape(mainPrefix)}warp w</code> 启动 WireProxy。";
+        return `❌ WireProxy 未运行。请先使用 <code>${htmlEscape(mainPrefix)}warp w</code> 启动 WireProxy。`;
       }
 
       // 获取当前端口
@@ -917,7 +910,7 @@ class WarpPlugin extends Plugin {
           await msg.edit({ text: "🔄 正在检查环境...", parseMode: "html" });
           const wpStatus = await WireproxyManager.getStatus();
           if (wpStatus.includes("✅ 运行中")) {
-            await msg.edit({ text: "❌ WireProxy 正在运行。请先使用 <code>${htmlEscape(mainPrefix)}warp stop</code> 停止它，然后再安装 Iptables 方案。", parseMode: "html" });
+            await msg.edit({ text: `❌ WireProxy 正在运行。请先使用 <code>${htmlEscape(mainPrefix)}warp stop</code> 停止它，然后再安装 Iptables 方案。`, parseMode: "html" });
             return;
           }
 
@@ -962,6 +955,7 @@ class WarpPlugin extends Plugin {
         default:
           // 未知命令
           await msg.edit({
+            text: `❌ <b>未知命令:</b> <code>${htmlEscape(sub)}</code>\n\n${helpText}`,
             parseMode: "html"
           });
       }

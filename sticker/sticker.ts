@@ -1,14 +1,16 @@
 import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient, tryGetCurrentGenerationContext } from "@utils/globalClient";
+import { getGlobalClient, tryGetCurrentGenerationContext } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
+import { resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api, TelegramClient } from "teleproto";
 import { sleep } from "teleproto/Helpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { safeGetMessages, safeGetReplyMessage } from "@utils/safeGetMessages";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { htmlEscape } from "@utils/htmlEscape";
+
 // 配置键定义
 const CONFIG_KEYS = {
   DEFAULT_PACK: "sticker_default_pack",
@@ -30,19 +32,21 @@ class ConfigManager {
 
     try {
       // 使用插件专用目录
-      this.configPath = path.join(
-        createDirectoryInAssets("nsticker"),
-        "config.json"
-      );
+      this.configPath = resolvePluginAssetFile({
+        plugin: "sticker",
+        fileName: "config.json",
+        legacyDirs: ["sticker"],
+        legacyFiles: [{ dir: "sticker", fileName: "config.json" }],
+      });
 
       // 以扁平结构初始化
-      this.db = await JSONFilePreset<Record<string, any>>(
+      this.db = await openStore<Record<string, any>>(
         this.configPath,
         { ...DEFAULT_CONFIG }
       );
       this.initialized = true;
     } catch (error) {
-      console.error("[nsticker] 初始化配置失败:", error);
+      console.error("[sticker] 初始化配置失败:", error);
     }
   }
 
@@ -64,7 +68,7 @@ class ConfigManager {
       await this.db.write();
       return true;
     } catch (error) {
-      console.error(`[nsticker] 设置配置失败 ${key}:`, error);
+      console.error(`[sticker] 设置配置失败 ${key}:`, error);
       return false;
     }
   }
@@ -78,20 +82,13 @@ class ConfigManager {
       await this.db.write();
       return true;
     } catch (error) {
-      console.error(`[nsticker] 删除配置失败 ${key}:`, error);
+      console.error(`[sticker] 删除配置失败 ${key}:`, error);
       return false;
     }
   }
 }
 
-
 // HTML转义（每个插件必须实现）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0] || ".";
@@ -152,6 +149,13 @@ class StickerPlugin extends Plugin {
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     sticker: async (msg: Api.Message) => await this.handleSticker(msg),
   };
+
+  private getUsername(user: Api.User): string {
+    // NFT 用户名位于 usernames 中，不一定会填充主 username 字段。
+    return user.username?.trim()
+      || user.usernames?.find(entry => entry.active && entry.username?.trim())?.username.trim()
+      || "";
+  }
 
   private async handleSticker(msg: Api.Message): Promise<void> {
     const client = await getGlobalClient();
@@ -223,7 +227,8 @@ class StickerPlugin extends Plugin {
       if (!(me instanceof Api.User)) {
           throw new StickerError("无法获取您的用户信息。");
       }
-      if (!me.username && !targetPackName) {
+      const username = this.getUsername(me);
+      if (!username && !targetPackName) {
         throw new StickerError(
           "您没有设置用户名，无法自动创建贴纸包。\n" +
           `请使用 <code>${htmlEscape(mainPrefix)}sticker &lt;您的贴纸包名&gt;</code> 设置一个默认包。`
@@ -235,7 +240,7 @@ class StickerPlugin extends Plugin {
       const { packName, shouldCreate } = await this.findOrCreatePack(
         client,
         targetPackName,
-        me.username || "user",
+        username || "user",
         stickerInfo
       );
 
@@ -260,7 +265,7 @@ class StickerPlugin extends Plugin {
       }
 
     } catch (error: any) {
-      console.error("[nsticker] 插件执行失败:", error);
+      console.error("[sticker] 插件执行失败:", error);
       
       // 处理特定错误类型
       if (error.message?.includes("FLOOD_WAIT")) {
@@ -303,8 +308,9 @@ class StickerPlugin extends Plugin {
       } else {
         const me = await safeGetMe(client);
            if (!me) return;
-        if (me instanceof Api.User && me.username) {
-            text += `未设置默认贴纸包，将自动使用 <code>${htmlEscape(me.username)}_...</code> 系列包。`;
+        const username = me instanceof Api.User ? this.getUsername(me) : "";
+        if (username) {
+            text += `未设置默认贴纸包，将自动使用 <code>${htmlEscape(username)}_...</code> 系列包。`;
         } else {
             text += `未设置默认贴纸包，且您没有用户名，收藏前必须先设置一个默认包。`;
         }
@@ -406,7 +412,8 @@ class StickerPlugin extends Plugin {
     packName: string,
     stickerInfo: { isAnimated: boolean; isVideo: boolean; isStatic: boolean; emoji: string, document: Api.InputDocument }
   ): Promise<void> {
-    let title = `@${me.username} 的收藏`;
+    const username = this.getUsername(me);
+    let title = `${username ? `@${username}` : me.firstName || "我的"} 的收藏`;
     if (stickerInfo.isAnimated) title += " (动态)";
     else if (stickerInfo.isVideo) title += " (视频)";
     else if (stickerInfo.isStatic) title += " (静态)";

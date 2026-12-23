@@ -1,5 +1,5 @@
 import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { Api } from "teleproto";
 import axios from "axios";
 import sharp from "sharp";
@@ -8,14 +8,7 @@ import * as path from "path";
 import { createDirectoryInTemp } from "@utils/pathHelpers";
 import * as cheerio from "cheerio";
 
-function htmlEscape(text: string): string {
-    return text
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#x27;");
-}
+import { htmlEscape } from "@utils/htmlEscape";
 
 const BGP_COMMON_HEADERS = {
     "User-Agent":
@@ -418,7 +411,7 @@ class BGPPlugin extends Plugin {
                                 adaptiveFiltering: true,
                                 palette: true,
                             })
-                            .sharpen(1.2, 1.0, 2.0)
+                            .sharpen({ sigma: 1.2, m1: 1.0, m2: 2.0 })
                             .toFile(pngPath);
 
                         try {
@@ -483,7 +476,7 @@ class BGPPlugin extends Plugin {
         },
     };
 
-
+    cleanup(): void {}
 }
 
 export default new BGPPlugin();

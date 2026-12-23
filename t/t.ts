@@ -1,19 +1,20 @@
-import { Plugin } from "@utils/pluginBase";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import * as fs from "fs/promises";
 import axios from "axios";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import path from "path";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
+import { createDirectoryInAssets, resolvePluginAssetFile } from "@utils/pathHelpers";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 
-const execPromise = promisify(exec);
+const execFileAsync = promisify(execFile);
 const DATA_FILE_NAME = "tts_data.json";
 
 interface UserConfig {
@@ -28,8 +29,13 @@ interface AllUserData {
   covers?: Record<string, string>;
 }
 
-const dataFilePath = path.join(createDirectoryInAssets("tts-plugin"), DATA_FILE_NAME);
-const cacheDir = createDirectoryInAssets("tts-plugin/cache");
+const dataFilePath = resolvePluginAssetFile({
+  plugin: "t",
+  fileName: DATA_FILE_NAME,
+  legacyDirs: ["tts-plugin"],
+  legacyFiles: [{ dir: "tts-plugin", fileName: DATA_FILE_NAME }],
+});
+const cacheDir = createDirectoryInAssets("t/cache", ["tts-plugin/cache"]);
 
 /** 读取 + 同步角色（把代码里的新角色并入到 json，不覆盖已有同名条目） */
 async function loadUserData(): Promise<AllUserData> {
@@ -144,7 +150,7 @@ async function generateMusic(
     );
     await fs.writeFile(rawFile, res.data);
 
-    const cmd: string[] = [`ffmpeg -y -i "${rawFile}"`];
+    const args: string[] = ["-y", "-i", rawFile];
 
     if (meta.cover) {
       const coverPath = path.join(cacheDir, `${meta.album}.jpg`);
@@ -154,28 +160,30 @@ async function generateMusic(
         await fs.writeFile(coverPath, coverRes.data);
       }
 
-      cmd.push(
-        `-i "${coverPath}"`,
-        `-map 0:a -map 1:v`,
-        `-c:a libmp3lame -q:a 2`,
-        `-c:v mjpeg`,
-        `-id3v2_version 3`,
-        `-disposition:v attached_pic`,
-        `-metadata:s:v title="Album cover"`,
-        `-metadata:s:v comment="Cover (front)"`
+      args.push(
+        "-i", coverPath,
+        "-map", "0:a",
+        "-map", "1:v",
+        "-c:a", "libmp3lame",
+        "-q:a", "2",
+        "-c:v", "mjpeg",
+        "-id3v2_version", "3",
+        "-disposition:v", "attached_pic",
+        "-metadata:s:v", "title=Album cover",
+        "-metadata:s:v", "comment=Cover (front)"
       );
     } else {
-      cmd.push(`-c:a libmp3lame -q:a 2`);
+      args.push("-c:a", "libmp3lame", "-q:a", "2");
     }
 
-    cmd.push(
-      `-metadata title="${meta.title}"`,
-      `-metadata artist="${meta.artist}"`,
-      `-metadata album="${meta.album}"`,
-      `"${finalFile}"`
+    args.push(
+      "-metadata", `title=${meta.title}`,
+      "-metadata", `artist=${meta.artist}`,
+      "-metadata", `album=${meta.album}`,
+      finalFile
     );
 
-    await execPromise(cmd.join(" "));
+    await execFileAsync("ffmpeg", args, { shell: false });
     return finalFile;
   } catch (e: any) {
     console.error("生成音乐失败:", e.message || e);
@@ -199,7 +207,7 @@ async function generateSpeechSimple(
       responseType: "arraybuffer",
     });
     await fs.writeFile(mp3File, res.data);
-    await execPromise(`ffmpeg -y -i "${mp3File}" -c:a libopus -b:a 64k -vbr on "${oggFile}"`);
+    await execFileAsync("ffmpeg", ["-y", "-i", mp3File, "-c:a", "libopus", "-b:a", "64k", "-vbr", "on", oggFile], { shell: false });
     return { oggFile, mp3File };
   } catch {
     return null;
@@ -228,7 +236,7 @@ async function tts(msg: Api.Message) {
   const userData = await loadUserData();
   const cfg = userData.users[userId];
   if (!cfg || !cfg.apiKey) {
-    await msg.edit({ text: "❌ 请先设置 API Key (${mainPrefix}tk)" });
+    await msg.edit({ text: `❌ 请先设置 API Key (${mainPrefix}tk)` });
     return;
   }
 
@@ -413,6 +421,47 @@ class TTSPlugin extends Plugin {
 • 更多角色选择请查看: https://fish.audio/zh-CN/app/discovery/
 `;
   cmdHandlers = { t: tts, ts: ttsSet, tk: setApiKey };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "t",
+    title: "t",
+    description: "TTS 语音合成配置",
+    category: "插件配置",
+    icon: "🔊",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "apiKey",
+            "label": "API 密钥",
+            "type": "password",
+            "secret": true,
+            "description": "TTS 服务 API 密钥"
+      },
+      {
+            "key": "defaultRole",
+            "label": "默认角色",
+            "type": "string",
+            "placeholder": "如: XiaoMo",
+            "description": "默认语音角色名称"
+      },
+      {
+            "key": "defaultRoleId",
+            "label": "默认角色 ID",
+            "type": "string",
+            "placeholder": "如: 1001",
+            "description": "默认语音角色 ID"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<UserConfig>(path.join(createDirectoryInAssets("t"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<UserConfig>(path.join(createDirectoryInAssets("t"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new TTSPlugin();

@@ -1,8 +1,9 @@
 import { Api } from "teleproto";
 import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import axios, { AxiosError } from "axios";
 
+import { htmlEscape } from "@utils/htmlEscape";
 
 interface CoinGeckoResponse {
   [coinId: string]: {
@@ -221,12 +222,6 @@ const CRYPTO_CURRENCIES: Record<string, { symbol: string, name: string, aliases?
 };
 
 // HTML转义工具
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 const codeTag = (text: string): string => `<code>${htmlEscape(text)}</code>`;
 
 const help_text = `🚀 <b>智能汇率查询助手</b>
@@ -292,6 +287,8 @@ class RatePlugin extends Plugin {
       `https://api.exchangerate.host/latest?base=${encodeURIComponent(key)}`,
       `https://open.er-api.com/v6/latest/${encodeURIComponent(key)}`,
       `https://api.frankfurter.app/latest?from=${encodeURIComponent(key)}`,
+      // AllRatesToday 公开 ECB 汇率表（无钥，返回 { result: 'success', rates: {...} }）
+      `https://allratestoday.com/api/open/latest/${encodeURIComponent(key)}`,
       // Coinbase 公共汇率（含法币与加密货币）
       `https://api.coinbase.com/v2/exchange-rates?currency=${encodeURIComponent(key.toUpperCase())}`,
       // jsDelivr 镜像的每日更新静态汇率（无钥，稳定）
@@ -301,7 +298,7 @@ class RatePlugin extends Plugin {
       try {
         const { data } = await axios.get(url, { timeout: 8000 });
         let rates: Record<string, number> | null = null;
-        // 标准结构与 open.er-api、frankfurter
+        // 标准结构与 open.er-api、frankfurter、allratestoday
         if (data?.rates) rates = data.rates;
         if (data?.result === 'success' && data?.rates) rates = data.rates;
         // Coinbase 结构: { data: { rates: { USD: "1", ... } } }
@@ -486,6 +483,14 @@ class RatePlugin extends Plugin {
           this.vsFiatsTs = now;
         } catch {}
       }
+      // 4) allratestoday.com 公开 ECB 汇率表（取 rates 的键作为法币列表）
+      if (!this.vsFiats || this.vsFiats.size === 0) {
+        try {
+          const { data } = await axios.get('https://allratestoday.com/api/open/latest/usd', { timeout: 8000 });
+          this.vsFiats = new Set(Object.keys(data?.rates || {}).map(k => k.toLowerCase()));
+          this.vsFiatsTs = now;
+        } catch {}
+      }
       // 最后兜底：使用常见法币列表（仅法币）
       if (!this.vsFiats || this.vsFiats.size === 0) {
         const commonFiats = ['usd', 'eur', 'gbp', 'jpy', 'cny', 'cad', 'aud', 'chf', 'nzd', 'sek', 'nok', 'dkk', 'pln', 'czk', 'huf', 'ron', 'bgn', 'hrk', 'rub', 'try', 'brl', 'mxn', 'sgd', 'hkd', 'krw', 'inr', 'thb', 'myr', 'php', 'idr', 'vnd', 'zar', 'ils', 'aed', 'sar', 'egp', 'kwd', 'qar', 'bhd', 'omr', 'jod', 'lbp', 'mad', 'dzd', 'tnd', 'ngn', 'ghs', 'kes', 'ugx', 'tzs', 'zmw', 'bwp', 'mur', 'scr', 'mvr', 'lkr', 'pkr', 'bdt', 'npr'];
@@ -555,7 +560,6 @@ class RatePlugin extends Plugin {
     return result;
   }
 
-
   private formatPrice(value: number): string {
     if (value >= 1) {
       return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -614,7 +618,6 @@ class RatePlugin extends Plugin {
       `${codeTag(`1 ${cryptoSymbol} = ${this.formatPrice(price)} ${fiatSymbol}`)}\n\n` +
       `⏰ <b>数据更新:</b> ${lastUpdated.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}`;
   }
-
 
   private async handleRate(msg: Api.Message): Promise<void> {
     const text = msg.text?.trim() || "";
@@ -715,7 +718,6 @@ class RatePlugin extends Plugin {
         });
         return;
       }
-
 
       // 智能构建响应消息
       const symbol1 = currency1.symbol.toUpperCase();

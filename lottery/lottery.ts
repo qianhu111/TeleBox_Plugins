@@ -1,5 +1,6 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient, getCurrentGeneration } from "@utils/runtimeManager";
 import path from "path";
 import Database from "better-sqlite3";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
@@ -9,35 +10,18 @@ import { TelegramClient } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
 import bigInt from "big-integer";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
+// Track pending setTimeout handles for safe cleanup on reload
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
 // Get command prefixes
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML escape function
-function htmlEscape(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
-
 function codeTag(text: string | number): string {
   return `<code>${htmlEscape(String(text))}</code>`;
-}
-
-// Timer tracking for safe cleanup
-const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-
-function trackTimer(timer: ReturnType<typeof setTimeout>): ReturnType<typeof setTimeout> {
-  pendingTimers.add(timer);
-  return timer;
-}
-
-function clearTrackedTimer(timer: ReturnType<typeof setTimeout>): void {
-  clearTimeout(timer);
-  pendingTimers.delete(timer);
 }
 
 // Initialize database
@@ -154,7 +138,6 @@ if (db) {
     );
   `);
 }
-
 
 // Prize warehouse management functions
 function createPrizeWarehouse(name: string): boolean {
@@ -433,7 +416,6 @@ function getLotteryWinners(lotteryId: number): any[] {
   `);
   return stmt.all(lotteryId);
 }
-
 
 // User validation functions
 async function validateUserConditions(client: TelegramClient, user: any, lottery: any, chatId: string): Promise<{ valid: boolean; reason?: string }> {
@@ -820,7 +802,6 @@ async function performLotteryDraw(client: TelegramClient, lottery: any): Promise
   }
 }
 
-
 // Enhanced message listener for lottery participation
 async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
   if (!msg.message || !msg.senderId || !msg.client) return;
@@ -861,9 +842,11 @@ async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
         parseMode: "html",
       });
       
-      // Delete both messages after delay
-      const dupDeleteTimer = setTimeout(async () => {
-        clearTrackedTimer(dupDeleteTimer);
+      // Delete both messages after delay (generation-safe)
+      const gen1 = getCurrentGeneration();
+      const t1 = setTimeout(async () => {
+        pendingTimers.delete(t1);
+        if (getCurrentGeneration() !== gen1) return;
         try {
           await replyMsg.delete();
           await msg.delete();
@@ -871,7 +854,7 @@ async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
           console.warn("Failed to delete duplicate participation messages:", error);
         }
       }, activeLottery.delete_delay * 1000);
-      trackTimer(dupDeleteTimer);
+      pendingTimers.add(t1);
     } catch (error) {
       console.warn("Failed to handle duplicate participation:", error);
     }
@@ -917,9 +900,11 @@ async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
       parseMode: "html",
     });
     
-    // Delete messages after delay
-    const joinDeleteTimer = setTimeout(async () => {
-      clearTrackedTimer(joinDeleteTimer);
+    // Delete messages after delay (generation-safe)
+    const gen2 = getCurrentGeneration();
+    const t2 = setTimeout(async () => {
+      pendingTimers.delete(t2);
+      if (getCurrentGeneration() !== gen2) return;
       try {
         await replyMsg.delete();
         await msg.delete();
@@ -927,7 +912,7 @@ async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
         console.warn("Failed to delete participation messages:", error);
       }
     }, activeLottery.delete_delay * 1000);
-    trackTimer(joinDeleteTimer);
+    pendingTimers.add(t2);
   } catch (error) {
     console.warn("Failed to send join confirmation:", error);
   }
@@ -937,7 +922,6 @@ async function handleEnhancedLotteryJoin(msg: any): Promise<void> {
     await performLotteryDraw(msg.client, activeLottery);
   }
 }
-
 
 // Help text with dynamic prefix
 const help_text = `🎰 <b>智能抽奖插件 - 完整功能指南</b>
@@ -1083,6 +1067,7 @@ const lottery = async (msg: Api.Message) => {
     // 无参数时显示错误提示，不自动显示帮助
     if (!sub) {
       await msg.edit({
+        text: `❌ <b>请指定子命令</b>\n\n💡 使用 <code>${mainPrefix}lottery help</code> 查看完整帮助`,
         parseMode: "html"
       });
       return;
@@ -1735,6 +1720,7 @@ const lottery = async (msg: Api.Message) => {
     }
 
     await msg.edit({
+      text: `❌ <b>未知子命令:</b> <code>${htmlEscape(sub)}</code>\n\n💡 使用 <code>${mainPrefix}lottery help</code> 查看完整帮助`,
       parseMode: "html"
     });
 
@@ -1769,6 +1755,53 @@ class LotteryPlugin extends Plugin {
   
   listenMessageHandler?: ((msg: Api.Message) => Promise<void>) | undefined =
     handleEnhancedLotteryJoin;
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "lottery",
+    title: "lottery",
+    description: "抽奖配置",
+    category: "插件配置",
+    icon: "🎰",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "minUsers",
+            "label": "最少参与人数",
+            "type": "number",
+            "min": 2,
+            "max": 100,
+            "default": 2,
+            "description": "抽奖最少需要的人数"
+      },
+      {
+            "key": "maxUsers",
+            "label": "最多参与人数",
+            "type": "number",
+            "min": 2,
+            "max": 1000,
+            "default": 100,
+            "description": "抽奖最多容纳的人数"
+      },
+      {
+            "key": "timeout",
+            "label": "等待时间 (秒)",
+            "type": "number",
+            "min": 10,
+            "max": 600,
+            "default": 60,
+            "description": "等待用户参与的截止时间"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("lottery"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("lottery"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new LotteryPlugin();

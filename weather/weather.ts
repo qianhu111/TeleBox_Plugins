@@ -1,19 +1,15 @@
-import { Plugin } from "../src/utils/pluginBase";
-import { getGlobalClient } from "../src/utils/globalClient";
-import { getPrefixes } from "../src/utils/pluginManager";
+import { Plugin } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
+import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML转义工具
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // Open-Meteo API 响应接口
 interface OpenMeteoResponse {
   latitude: number;
@@ -163,6 +159,7 @@ class WeatherPlugin extends Plugin {
       // 无参数时显示错误提示
       if (args.length === 0) {
         await msg.edit({
+          text: `❌ <b>请指定城市名</b>\n\n<b>用法:</b>\n<code>${mainPrefix}weather &lt;城市名&gt;</code>\n\n<b>示例:</b>\n<code>${mainPrefix}weather 北京</code>\n<code>${mainPrefix}weather London</code>`,
           parseMode: "html"
         });
         return;

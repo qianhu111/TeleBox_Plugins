@@ -1,12 +1,12 @@
-import { Plugin } from "../src/utils/pluginBase";
+import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
-import { getGlobalClient, type GenerationContext } from "../src/utils/globalClient";
+import { getGlobalClient, type GenerationContext } from "@utils/runtimeManager";
 import { Api } from "teleproto";
-import { createDirectoryInAssets } from "../src/utils/pathHelpers";
+import { createDirectoryInAssets } from "@utils/pathHelpers";
 import Database from "better-sqlite3";
 import path from "path";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
@@ -42,8 +42,15 @@ class AutoDelPlugin extends Plugin {
   private settings: Map<string, number> = new Map();
   private lifecycle: GenerationContext | null = null;
 
-  setup(context: { lifecycle: GenerationContext }): void {
+  async setup(context: { lifecycle: GenerationContext }): Promise<void> {
     this.lifecycle = context.lifecycle;
+    // Singleton plugin: the constructor's initDatabase() only runs once, but
+    // cleanup() nulls this.db and clears this.settings on every reload. Without
+    // re-initializing here, autodel silently stops working after .reload (db is
+    // null, settings empty) until a full process restart. Re-init on every load.
+    if (!this.db) {
+      await this.initDatabase();
+    }
   }
   
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {

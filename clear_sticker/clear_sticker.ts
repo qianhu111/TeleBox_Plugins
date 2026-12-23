@@ -1,5 +1,5 @@
-import { Plugin } from "../src/utils/pluginBase";
-import { getGlobalClient } from "../src/utils/globalClient";
+import { Plugin } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { Api } from "teleproto";
 import bigInt from "big-integer";
 import { getPrefixes } from "@utils/pluginManager";
@@ -12,7 +12,7 @@ const mainPrefix = prefixes[0];
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
 function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
-  const t = scheduleTimer(() => {
+  const t = setTimeout(() => {
     pendingTimers.delete(t);
     fn();
   }, ms);
@@ -62,7 +62,7 @@ class ClearStickerPlugin extends Plugin {
         const countArg = parseInt(args[0]);
         if (isNaN(countArg) || countArg < 1) {
           await msg.edit({
-            text: "❌ 请输入有效的贴纸数量，例如：${mainPrefix}clear_sticker 100"
+            text: `❌ 请输入有效的贴纸数量，例如：${mainPrefix}clear_sticker 100`
           });
           return;
         }
@@ -212,13 +212,11 @@ class ClearStickerPlugin extends Plugin {
       });
     }
   }
-}
-
-
   cleanup(): void {
     for (const timer of pendingTimers) {
       clearTimeout(timer);
     }
     pendingTimers.clear();
   }
+}
 export default new ClearStickerPlugin();

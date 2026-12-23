@@ -1,12 +1,15 @@
-import { Plugin } from "@utils/pluginBase";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import axios from "axios";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "js-yaml";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 interface NeZhaConfig {
   url: string;
@@ -112,16 +115,6 @@ function saveConfig(config: NeZhaConfig): void {
   } catch (e) {
     console.error("Failed to save nezha config:", e);
   }
-}
-
-function htmlEscape(text: string): string {
-  if (typeof text !== "string") return "";
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function formatBytes(bytes: number): string {
@@ -801,6 +794,51 @@ class NeZhaPlugin extends Plugin {
   `;
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     nezha,
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "nezha",
+    title: "nezha",
+    description: "服务器监控配置",
+    category: "插件配置",
+    icon: "📊",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "url",
+            "label": "面板地址",
+            "type": "string",
+            "description": "哪吒监控面板地址"
+      },
+      {
+            "key": "secret",
+            "label": "API 密钥",
+            "type": "password",
+            "secret": true,
+            "description": "哪吒监控 API 访问密钥"
+      },
+      {
+            "key": "configPath",
+            "label": "配置文件路径",
+            "type": "string",
+            "description": "哪吒监控 YAML 配置文件路径"
+      },
+      {
+            "key": "serviceMonitor",
+            "label": "服务监控",
+            "type": "boolean",
+            "description": "开启服务端口监控"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<NeZhaConfig>(path.join(createDirectoryInAssets("nezha"), "config.json"), {} as any);
+      return db.data as unknown as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<NeZhaConfig>(path.join(createDirectoryInAssets("nezha"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
   };
 }
 

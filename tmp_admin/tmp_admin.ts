@@ -1,15 +1,16 @@
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { tryGetCurrentRuntime } from "@utils/runtimeManager";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import bigInt from "big-integer";
 import path from "path";
 import { Api } from "teleproto";
 import { sleep } from "teleproto/Helpers";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -61,6 +62,7 @@ type TempAdminJob = {
   userEntity: any;
   userId: number;
   userDisplay: string;
+  originalRank: string;
   replyToMsgId?: number;
   expiresAt: number;
   retryCount: number;
@@ -84,6 +86,7 @@ type StoredJob = {
   user: StoredUser;
   userId: number;
   userDisplay: string;
+  originalRank?: string;
   replyToMsgId?: number;
   expiresAt: number;
   retryCount?: number;
@@ -97,15 +100,6 @@ type CommandResponse = {
   text: string;
   parseMode?: "html";
 };
-
-function htmlEscape(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
 
 function codeTag(text: string | number): string {
   return `<code>${htmlEscape(String(text))}</code>`;
@@ -299,6 +293,11 @@ function isTemporaryAdminParticipant(participant?: any): boolean {
   );
 }
 
+function getParticipantRank(participant?: any): string {
+  const rank = (participant as any)?.rank;
+  return typeof rank === "string" ? rank : "";
+}
+
 async function formatEntity(target: any, mention?: boolean, throwErrorIfFailed?: boolean) {
   const client = await getGlobalClient();
   if (!client) throw new Error("Telegram 客户端未初始化");
@@ -342,7 +341,7 @@ async function formatEntity(target: any, mention?: boolean, throwErrorIfFailed?:
 
 class TmpAdminPlugin extends Plugin {
   private jobs = new Map<string, TempAdminJob>();
-  private dbPromise?: Promise<Low<TmpAdminDB>>;
+  private dbPromise?: Promise<Store<TmpAdminDB>>;
   private dbQueue: Promise<void> = Promise.resolve();
   private restorePromise: Promise<void>;
 
@@ -507,6 +506,11 @@ class TmpAdminPlugin extends Plugin {
       return;
     }
 
+    const existingJob = this.jobs.get(key);
+    const originalRank =
+      existingJob?.originalRank ??
+      (isTemporaryAdminParticipant(participant) ? "" : getParticipantRank(participant));
+
     try {
       await client.invoke(
         new Api.channels.EditAdmin({
@@ -526,6 +530,7 @@ class TmpAdminPlugin extends Plugin {
         userEntity,
         userId,
         userDisplay: user.display,
+        originalRank,
         replyToMsgId: getReplyToMsgId(msg, trigger),
         expiresAt,
         retryCount: 0,
@@ -625,7 +630,7 @@ class TmpAdminPlugin extends Plugin {
       const client = await getGlobalClient();
       if (!client) throw new Error("Telegram 客户端未初始化");
 
-      await this.demoteAdmin(client, channel, userEntity);
+      await this.demoteAdmin(client, channel, userEntity, job?.originalRank);
 
       this.clearLocalJob(key);
       await this.deleteStoredJob(key);
@@ -676,7 +681,7 @@ class TmpAdminPlugin extends Plugin {
         }
 
         try {
-          await this.demoteAdmin(job.client, job.channel, job.userEntity);
+          await this.demoteAdmin(job.client, job.channel, job.userEntity, job.originalRank);
         } catch (e) {
           scheduleRetry(e);
           return;
@@ -729,10 +734,10 @@ class TmpAdminPlugin extends Plugin {
     this.jobs.delete(key);
   }
 
-  private getDb(): Promise<Low<TmpAdminDB>> {
+  private getDb(): Promise<Store<TmpAdminDB>> {
     if (!this.dbPromise) {
       const filePath = path.join(createDirectoryInAssets(pluginName), "jobs.json");
-      this.dbPromise = JSONFilePreset<TmpAdminDB>(filePath, { jobs: {} });
+      this.dbPromise = openStore<TmpAdminDB>(filePath, { jobs: {} });
     }
     return this.dbPromise;
   }
@@ -757,6 +762,7 @@ class TmpAdminPlugin extends Plugin {
       user: serializeUser(job.userEntity),
       userId: job.userId,
       userDisplay: job.userDisplay,
+      originalRank: job.originalRank,
       replyToMsgId: job.replyToMsgId,
       expiresAt: job.expiresAt,
       retryCount: job.retryCount,
@@ -810,6 +816,7 @@ class TmpAdminPlugin extends Plugin {
           userEntity,
           userId: stored.userId,
           userDisplay: stored.userDisplay,
+          originalRank: stored.originalRank || "",
           replyToMsgId: stored.replyToMsgId,
           expiresAt: stored.expiresAt,
           retryCount: stored.retryCount || 0,
@@ -827,13 +834,13 @@ class TmpAdminPlugin extends Plugin {
     }
   }
 
-  private async demoteAdmin(client: any, channel: any, userEntity: any): Promise<void> {
+  private async demoteAdmin(client: any, channel: any, userEntity: any, originalRank?: string): Promise<void> {
     await client.invoke(
       new Api.channels.EditAdmin({
         channel,
         userId: userEntity,
         adminRights: new Api.ChatAdminRights({}),
-        rank: "",
+        rank: originalRank || "",
       })
     );
   }
@@ -983,6 +990,32 @@ class TmpAdminPlugin extends Plugin {
 
     return {};
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "tmp_admin",
+    title: "tmp_admin",
+    description: "临时管理员配置",
+    category: "插件配置",
+    icon: "🛡️",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "enabled",
+            "label": "启用",
+            "type": "boolean",
+            "description": "开启临时管理员功能"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new TmpAdminPlugin();

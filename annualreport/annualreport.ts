@@ -1,18 +1,14 @@
 import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
 import axios from "axios";
 
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
 async function getAllDialogs(client: any): Promise<any[]> {
   const dialogMap = new Map<string, any>();
@@ -54,11 +50,10 @@ class AnnualReportPlugin extends Plugin {
   constructor() {
     super();
     this.configPath = path.join(createDirectoryInAssets(this.PLUGIN_NAME), "stats.json");
-    this.initDB();
   }
 
   private async initDB() {
-    this.db = await JSONFilePreset(this.configPath, {
+    this.db = await openStore(this.configPath, {
       startTime: Date.now(), // 记录插件首次运行时间
       reportCount: 0
     });

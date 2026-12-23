@@ -1,5 +1,6 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
@@ -8,12 +9,14 @@ import * as fs from "fs";
 import * as path from "path";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // 远程配置URL
 const baseRepoURL =
-  "https://github.com/TeleBoxOrg/TeleBox_Plugins/raw/refs/heads/main/fadian/";
+  "https://github.com/TeleBoxOrg/TeleBox-Plugins/raw/refs/heads/main/fadian/";
 const ASSET_PATH = createDirectoryInAssets("fadian");
 
 // 配置文件映射
@@ -29,21 +32,6 @@ const configFiles = {
 let configCache: { [key: string]: string[] } = {};
 let lastUpdateCheck = 0;
 const UPDATE_INTERVAL = 5 * 60 * 1000; // 5分钟检查一次
-
-const htmlEscape = (text: string): string =>
-  (text || "").replace(
-    /[&<>"']/g,
-    (m) =>
-      ((
-        {
-          "&": "&amp;",
-          "<": "&lt;",
-          ">": "&gt;",
-          '"': "&quot;",
-          "'": "&#x27;",
-        } as any
-      )[m] || m)
-  );
 
 const filterInput = (s: string): string =>
   (s || "")
@@ -371,6 +359,41 @@ class FadianPlugin extends Plugin {
       });
     }
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "fadian",
+    title: "fadian",
+    description: "粉丝发电配置",
+    category: "插件配置",
+    icon: "⚡",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "enabled",
+            "label": "启用",
+            "type": "boolean",
+            "description": "开启后自动响应发电消息"
+      },
+      {
+            "key": "cooldown",
+            "label": "冷却时间 (分钟)",
+            "type": "number",
+            "min": 1,
+            "max": 1440,
+            "default": 60,
+            "description": "两次发电消息的最小间隔，防止刷屏"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("fadian"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("fadian"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new FadianPlugin();

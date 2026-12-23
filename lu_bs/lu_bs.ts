@@ -1,22 +1,18 @@
 // plugins/lu_bs.ts
 import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML转义函数
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 帮助文本
 const HELP_TEXT = `🕒 <b>鲁小迅整点报时</b>
 
@@ -65,14 +61,12 @@ class LuBsPlugin extends Plugin {
 
   constructor() {
     super();
-    this.initDB();
-    this.loadStickerSet();
   }
 
   // 初始化数据库
   private async initDB() {
     const dbPath = path.join(createDirectoryInAssets(this.PLUGIN_NAME), "subscriptions.json");
-    this.db = await JSONFilePreset(dbPath, { 
+    this.db = await openStore(dbPath, { 
       subscriptions: [],
       lastMessages: {} // 存储最后发送的消息ID，用于删除
     });
@@ -349,9 +343,9 @@ class LuBsPlugin extends Plugin {
     text += `• 总订阅数: <code>${totalSubscriptions}</code>\n\n`;
     
     if (isSubscribed) {
-      text += "💡 使用 <code>${mainPrefix}lu_bs unsub</code> 退订";
+      text += `💡 使用 <code>${mainPrefix}lu_bs unsub</code> 退订`;
     } else {
-      text += "💡 使用 <code>${mainPrefix}lu_bs sub</code> 订阅";
+      text += `💡 使用 <code>${mainPrefix}lu_bs sub</code> 订阅`;
     }
 
     await msg.edit({ text, parseMode: "html" });

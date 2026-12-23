@@ -1,7 +1,7 @@
 //@ts-nocheck
 import { Api } from "teleproto";
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { AliasDB } from "@utils/aliasDB";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
@@ -9,13 +9,9 @@ import fs from "fs/promises";
 import path from "path";
 import { safeGetMessages } from "@utils/safeGetMessages";
 
-// HTML转义工具（每个插件必须实现）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
+// HTML转义工具（每个插件必须实现）
 const CONFIG_FILE_PATH = path.join(
   createDirectoryInAssets("autodelcmd"),
   "config.json"
@@ -127,8 +123,8 @@ class AutoDeleteService {
       { command: "tpm", delay: 120, parameters: ["s", "search", "ls", "i", "install"] },
       
       // 120秒删除的命令
-      { command: "h", delay: 120 },
-      { command: "help", delay: 120 },
+      { command: "h", delay: 120, deleteResponse: true },
+      { command: "help", delay: 120, deleteResponse: true },
       { command: "dc", delay: 120 },
       { command: "ip", delay: 120 },
       { command: "ping", delay: 120 },
@@ -451,14 +447,20 @@ class AutoDeleteService {
           const msgChatId = this.getChatId(msg);
           const isInSavedMessages = cachedUserId && msgChatId?.toString() === cachedUserId;
           
+          let deletedCount = 0;
+          const MAX_RESPONSE_MESSAGES = 3; // 最多删除3条响应消息
+          
           for (const message of messages) {
             // 跳过命令消息本身
             if (message.id === msg.id) continue;
             
+            // 达到删除上限，停止查找
+            if (deletedCount >= MAX_RESPONSE_MESSAGES) break;
+            
             let shouldDelete = false;
             
             if (isInSavedMessages) {
-              // 在 Saved Messages 中，查找消息ID小于命令消息ID的最近消息作为响应
+              // 在 Saved Messages 中，查找消息ID大于命令消息ID的最近消息作为响应
               // 因为响应通常在命令之后发送，ID会更大，但获取的消息列表是按时间倒序的
               if (message.id > msg.id) {
                 shouldDelete = true;
@@ -471,11 +473,13 @@ class AutoDeleteService {
             }
             
             if (shouldDelete) {
-              console.log(`[autodelcmd] 找到响应消息 ID ${message.id}，将一同删除`);
+              console.log(`[autodelcmd] 找到响应消息 ID ${message.id}，将一同删除 (${deletedCount + 1}/${MAX_RESPONSE_MESSAGES})`);
               await this.delayDelete(message, matchedRule.delay);
-              break;
+              deletedCount++;
             }
           }
+          
+          console.log(`[autodelcmd] 共找到 ${deletedCount} 条响应消息`);
           
           // 删除命令消息本身
           await this.delayDelete(msg, matchedRule.delay);
@@ -696,10 +700,6 @@ async function ensureServiceInitialized(): Promise<boolean> {
 }
 
 class AutoDeletePlugin extends Plugin {
-  cleanup(): void {
-    // 真实资源清理：释放插件持有的定时器、监听器、运行时状态或临时资源。
-  }
-
   // 插件启动时自动初始化
   constructor() {
     super();
@@ -1168,6 +1168,50 @@ class AutoDeletePlugin extends Plugin {
     } catch (error) {
       console.error("[autodelcmd] listenMessageHandler 错误:", error);
     }
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "autodelcmd",
+    title: "autodelcmd",
+    description: "自动删除命令消息配置",
+    category: "插件配置",
+    icon: "🗑️",
+    getSchema: (): PanelSettingField[] => [
+      {
+        "key": "enabled",
+        "label": "启用自动删除",
+        "type": "boolean",
+        "description": "开启后自动删除用户发送的指令消息"
+      }
+    ],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      if (serviceInstance) {
+        return { enabled: serviceInstance.isEnabled() };
+      }
+      try {
+        const data = await fs.readFile(CONFIG_FILE_PATH, "utf-8");
+        const config = JSON.parse(data) as AutoDeleteConfig;
+        return { enabled: config.enabled === true };
+      } catch {
+        return { enabled: false };
+      }
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      if (!Object.prototype.hasOwnProperty.call(patch, "enabled")) return;
+      const enabled = patch.enabled === true;
+      if (serviceInstance) {
+        await serviceInstance.setEnabled(enabled);
+        return;
+      }
+      let config: AutoDeleteConfig = {};
+      try {
+        config = JSON.parse(await fs.readFile(CONFIG_FILE_PATH, "utf-8")) as AutoDeleteConfig;
+      } catch { /* first run: start from empty config */ }
+      config.enabled = enabled;
+      await fs.mkdir(path.dirname(CONFIG_FILE_PATH), { recursive: true });
+      await fs.writeFile(CONFIG_FILE_PATH, JSON.stringify(config, null, 2));
+    },
   };
 }
 

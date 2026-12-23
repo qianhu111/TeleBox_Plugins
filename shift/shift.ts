@@ -1,11 +1,11 @@
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import path from "path";
 import Database from "better-sqlite3";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import {
   getGlobalClient,
   tryGetCurrentGenerationContext,
-} from "@utils/globalClient";
+} from "@utils/runtimeManager";
 import { TelegramClient } from "teleproto";
 import { NewMessage, NewMessageEvent } from "teleproto/events";
 import { Api } from "teleproto/tl";
@@ -17,8 +17,10 @@ import {
   getEntityWithHash,
 } from "@utils/entityHelpers";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as fs from "fs";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 async function formatEntity(
   target: any,
@@ -72,21 +74,6 @@ async function formatEntity(
 }
 
 // HTML 转义（规范要求）
-const htmlEscape = (text: string): string =>
-  String(text || "").replace(
-    /[&<>"']/g,
-    (m) =>
-      ((
-        {
-          "&": "&amp;",
-          "<": "&lt;",
-          ">": "&gt;",
-          '"': "&quot;",
-          "'": "&#x27;",
-        } as any
-      )[m] || m)
-  );
-
 // 获取命令前缀
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -130,6 +117,7 @@ interface BackupTask {
   processedMessages: number;
   failedMessages: number;
   lastMessageId?: number;
+  reverse?: boolean;
 }
 
 // Initialize database (支持双模式)
@@ -140,10 +128,11 @@ let useLowdb = false;
 // 尝试初始化数据库
 const dbPath = createDirectoryInAssets("shift");
 const sqlitePath = path.join(dbPath, "shift.db");
-const lowdbPath = path.join(dbPath, "shift_v2.json");
+const lowdbPath = path.join(dbPath, "shift_v2.jsonl");
+const lowdbLegacyPath = path.join(dbPath, "shift_v2.json");
 
 // 检查是否已有 lowdb 或需要迁移
-if (fs.existsSync(lowdbPath)) {
+if (fs.existsSync(lowdbPath) || fs.existsSync(lowdbLegacyPath)) {
   useLowdb = true;
 } else if (fs.existsSync(sqlitePath)) {
   // SQLite 存在，准备迁移
@@ -169,7 +158,7 @@ async function initDatabase() {
         useLowdb: true,
       },
     };
-    lowdb = await JSONFilePreset<ShiftDatabaseV2>(lowdbPath, defaultData);
+    lowdb = await openStore<ShiftDatabaseV2>(lowdbPath, defaultData);
     console.log("[SHIFT] 使用 lowdb 数据库");
   } else if (sqliteDb) {
     // 初始化 SQLite 表
@@ -250,7 +239,7 @@ async function migrateToLowdb(): Promise<boolean> {
       },
     };
 
-    lowdb = await JSONFilePreset<ShiftDatabaseV2>(lowdbPath, migratedData);
+    lowdb = await openStore<ShiftDatabaseV2>(lowdbPath, migratedData);
     await lowdb.write();
 
     // 备份旧数据库
@@ -801,7 +790,10 @@ const HELP_TEXT = `🚀 <b>转发规则管理插件</b>
 • <code>${mainPrefix}shift clean</code> - 清理损坏的规则数据
 
 <b>🔄 备份功能</b>
-• <code>${mainPrefix}shift backup &lt;源&gt; &lt;目标&gt;</code> - 创建备份任务
+• <code>${mainPrefix}shift backup &lt;源&gt; &lt;目标&gt;</code> - 创建备份任务（默认倒序：新→旧）
+• <code>${mainPrefix}shift backup &lt;源&gt; &lt;目标&gt; --asc</code> - 正序备份（旧→新，保持原始顺序）
+• <code>${mainPrefix}shift backup status &lt;任务ID&gt;</code> - 查看备份进度
+• <code>${mainPrefix}shift backup resume &lt;任务ID&gt;</code> - 恢复中断的备份
 
 <b>🎯 支持的消息类型</b>
 
@@ -821,7 +813,8 @@ const HELP_TEXT = `🚀 <b>转发规则管理插件</b>
 • <code>${mainPrefix}shift set @channel1 @channel2|TopicID</code>
 • <code>${mainPrefix}shift del 1</code>
 • <code>${mainPrefix}shift filter 1 add 广告</code>
-• <code>${mainPrefix}shift backup @oldchat @newchat</code>`;
+• <code>${mainPrefix}shift backup @oldchat @newchat</code>
+• <code>${mainPrefix}shift backup @oldchat @newchat --asc</code>`;
 // 规范：提供 help_text 常量并在 description 中引用
 const help_text = HELP_TEXT;
 
@@ -854,6 +847,7 @@ class AdaptiveRateLimiter {
 type BackupCallbacks = {
   batchSize?: number;
   delayMs?: number;
+  reverse?: boolean; // true = 正序（旧→新），false/undefined = 倒序（新→旧，默认）
   onProgress?: (current: number, total: number) => void | Promise<void>;
   onComplete?: (stats: {
     totalMessages: number;
@@ -890,6 +884,7 @@ class BackupManager {
       totalMessages: 0,
       processedMessages: 0,
       failedMessages: 0,
+      reverse: options.reverse || false,
     };
 
     this.tasks.set(taskId, { task });
@@ -939,72 +934,148 @@ class BackupManager {
       const totalCount = (messages as any).total || 0;
       task.totalMessages = totalCount;
 
-      // 批量处理消息
-      let hasMore = true;
-      let offsetId = task.lastMessageId || 0;
+      if (task.reverse) {
+        // ===== 正序模式：两阶段 =====
+        // Phase 1: 收集所有消息 ID（API 返回顺序：新→旧）
+        const allIds: number[] = [];
+        let collectOffset = 0;
+        let collecting = true;
 
-      while (hasMore && task.status === "running") {
-        throwIfAborted(signal);
-        const batch = await safeGetMessages(client, task.sourceId, {
-          limit: batchSize,
-          offsetId,
-        });
+        while (collecting) {
+          throwIfAborted(signal);
+          const batch = await safeGetMessages(client, task.sourceId, {
+            limit: batchSize,
+            offsetId: collectOffset,
+          });
 
-        if (batch.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        for (const message of batch) {
-          if (task.status !== "running") {
+          if (batch.length === 0) {
+            collecting = false;
             break;
           }
 
+          for (const msg of batch) {
+            allIds.push(msg.id);
+          }
+          collectOffset = batch[batch.length - 1].id;
+
+          // 收集阶段进度（每 200 条报告一次）
+          if (options.onProgress && allIds.length % 200 === 0) {
+            await options.onProgress(0, totalCount);
+          }
+        }
+
+        // 反转：旧→新（正序）
+        allIds.reverse();
+        task.totalMessages = allIds.length;
+
+        // Phase 2: 按正序逐条转发
+        const startIndex = task.lastMessageId
+          ? allIds.indexOf(task.lastMessageId) + 1
+          : 0;
+
+        for (let i = startIndex; i < allIds.length; i++) {
+          if (task.status !== "running") break;
+
           try {
             throwIfAborted(signal);
-            // 限流控制
             await this.rateLimiter.throttle(signal);
             throwIfAborted(signal);
 
-            // 转发消息
             await client.forwardMessages(task.targetId, {
-              messages: [message.id],
+              messages: [allIds[i]],
               fromPeer: task.sourceId,
             });
 
             task.processedMessages++;
-            task.lastMessageId = message.id;
-            offsetId = message.id;
+            task.lastMessageId = allIds[i];
 
-            // 进度回调
             if (options.onProgress && task.processedMessages % 10 === 0) {
               await options.onProgress(task.processedMessages, task.totalMessages);
             }
 
-            // 成功后调整限流
             this.rateLimiter.onSuccess();
           } catch (error: unknown) {
             if (isAbortError(error)) {
               task.status = "failed";
               return;
             }
-
             task.failedMessages++;
-
             const errorMessage = error instanceof Error ? error.message : String(error);
-            // 处理限流错误
             if (errorMessage.includes("FLOOD_WAIT")) {
-              const waitTime = parseInt(
-                errorMessage.match(/\d+/)?.[0] || "60"
-              );
+              const waitTime = parseInt(errorMessage.match(/\d+/)?.[0] || "60");
               this.rateLimiter.onFloodWait(waitTime);
               await abortableSleep(waitTime * 1000, signal);
             }
           }
         }
+      } else {
+        // ===== 倒序模式（默认）：流式处理 =====
+        let hasMore = true;
+        let offsetId = task.lastMessageId || 0;
 
-        if (task.status !== "running") {
-          break;
+        while (hasMore && task.status === "running") {
+          throwIfAborted(signal);
+          const batch = await safeGetMessages(client, task.sourceId, {
+            limit: batchSize,
+            offsetId,
+          });
+
+          if (batch.length === 0) {
+            hasMore = false;
+            break;
+          }
+
+          for (const message of batch) {
+            if (task.status !== "running") {
+              break;
+            }
+
+            try {
+              throwIfAborted(signal);
+              // 限流控制
+              await this.rateLimiter.throttle(signal);
+              throwIfAborted(signal);
+
+              // 转发消息
+              await client.forwardMessages(task.targetId, {
+                messages: [message.id],
+                fromPeer: task.sourceId,
+              });
+
+              task.processedMessages++;
+              task.lastMessageId = message.id;
+              offsetId = message.id;
+
+              // 进度回调
+              if (options.onProgress && task.processedMessages % 10 === 0) {
+                await options.onProgress(task.processedMessages, task.totalMessages);
+              }
+
+              // 成功后调整限流
+              this.rateLimiter.onSuccess();
+            } catch (error: unknown) {
+              if (isAbortError(error)) {
+                task.status = "failed";
+                return;
+              }
+
+              task.failedMessages++;
+
+              const errorMessage = error instanceof Error ? error.message : String(error);
+              // 处理限流错误
+              if (errorMessage.includes("FLOOD_WAIT")) {
+                const waitTime = parseInt(
+                  errorMessage.match(/\d+/)?.[0] || "60"
+                );
+                this.rateLimiter.onFloodWait(waitTime);
+                await abortableSleep(waitTime * 1000, signal);
+              }
+            }
+          }
+
+          if (task.status !== "running") {
+            break;
+          }
         }
       }
 
@@ -1914,16 +1985,20 @@ class ShiftPlugin extends Plugin {
           }
 
           // 开始新备份
-          if (args.length < 3) {
+          // 解析 --asc 参数（正序：旧→新）
+          const hasAsc = args.some((a: string) => a === "--asc");
+          const filteredArgs = args.filter((a: string) => a !== "--asc");
+
+          if (filteredArgs.length < 3) {
             await msg.edit({
-              text: `❌ <b>参数不足</b>\n\n<b>用法：</b> <code>${mainPrefix}shift backup [源] [目标]</code>`,
+              text: `❌ <b>参数不足</b>\n\n<b>用法：</b> <code>${mainPrefix}shift backup [源] [目标] [--asc]</code>\n\n<b>--asc</b>：正序备份（旧→新），默认为倒序（新→旧）`,
               parseMode: "html",
             });
             return;
           }
 
-          const sourceInput = args[1];
-          const targetInput = args[2];
+          const sourceInput = filteredArgs[1];
+          const targetInput = filteredArgs[2];
 
           let source: any;
           let target: any;
@@ -1945,8 +2020,9 @@ class ShiftPlugin extends Plugin {
           }
 
           // 使用新的 BackupManager
+          const orderLabel = hasAsc ? "正序（旧→新）" : "倒序（新→旧）";
           const progressMsg = await msg.edit({
-            text: `🔄 <b>开始备份</b>\n\n从 ${htmlEscape(
+            text: `🔄 <b>开始备份</b>（${orderLabel}）\n\n从 ${htmlEscape(
               getDisplayName(source)
             )} 到 ${htmlEscape(getDisplayName(target))} 的历史消息...`,
             parseMode: "html",
@@ -1959,6 +2035,7 @@ class ShiftPlugin extends Plugin {
           const taskId = await BackupManager.startBackup(sourceId, targetId, {
             batchSize: 50,
             delayMs: 500,
+            reverse: hasAsc,
             onProgress: async (current, total) => {
               if (current % 50 === 0 && progressMsg) {
                 await progressMsg.edit({
@@ -2005,6 +2082,51 @@ class ShiftPlugin extends Plugin {
   listenMessageHandler?:
     | ((msg: Api.Message, options?: { isEdited?: boolean }) => Promise<void>)
     | undefined = shiftMessageListener;
+
+  // Panel Settings Adapter
+    panelAdapter: PanelSettingsAdapter = {
+      id: "shift",
+      title: "shift",
+      description: "排班管理配置",
+      category: "插件配置",
+      icon: "📋",
+      getSchema: (): PanelSettingField[] => [
+        {
+              "key": "timezone",
+              "label": "时区",
+              "type": "select",
+              "options": [
+                    { "value": "Asia/Shanghai", "label": "中国标准时间 (UTC+8)" },
+                    { "value": "Asia/Tokyo", "label": "日本标准时间 (UTC+9)" },
+                    { "value": "Asia/Singapore", "label": "新加坡时间 (UTC+8)" },
+                    { "value": "America/New_York", "label": "东部时间 (UTC-5)" },
+                    { "value": "America/Los_Angeles", "label": "太平洋时间 (UTC-8)" },
+                    { "value": "Europe/London", "label": "伦敦时间 (UTC+0)" },
+                    { "value": "Europe/Berlin", "label": "柏林时间 (UTC+1)" },
+                    { "value": "Australia/Sydney", "label": "悉尼时间 (UTC+10)" },
+                    { "value": "Pacific/Auckland", "label": "奥克兰时间 (UTC+12)" },
+                    { "value": "UTC", "label": "协调世界时 (UTC+0)" }
+              ],
+              "default": "Asia/Shanghai"
+        },
+        {
+              "key": "reminderTime",
+              "label": "提醒时间",
+              "type": "string",
+              "default": "09:00",
+              "description": "每日提醒时间，格式 HH:MM（24小时制）"
+        }
+  ],
+      getValues: async (): Promise<Record<string, unknown>> => {
+        const db = await openStore<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
+        return db.data as Record<string, unknown>;
+      },
+      setValues: async (patch: Record<string, unknown>): Promise<void> => {
+        const db = await openStore<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
+        Object.assign(db.data, patch);
+        await db.write();
+      },
+    };
 }
 
 // Update stats function

@@ -1,21 +1,20 @@
 /*自动昵称更新插件 v3*/
 
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { cronManager } from "@utils/cronManager";
 import * as path from "path";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // === 配置与工具函数 ===
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#x27;'}[m] || m));
-
 // 帮助文本定义（必需）
 const help_text = `🤖 <b>自动昵称更新插件 v3</b>
 
@@ -29,9 +28,9 @@ const help_text = `🤖 <b>自动昵称更新插件 v3</b>
 
 <b>🔧 基础操作：</b>
 <blockquote expandable>• <code>${mainPrefix}acn save</code>
-  保存您当前的昵称为"原始昵称"。这是所有动态更新的基础
+  保存/更新「原始昵称」基准（只改姓名，其它配置保留）
   保存后，插件会以此为基准，在每次更新时加上时间、文案等内容
-  ⚠️ 建议在"干净"昵称下执行（不含时间等动态内容）
+  ⚠️ 建议在"干净"昵称下执行；已有 weather/style/order 等设置不会被清空
 • <code>${mainPrefix}acn on</code> / <code>off</code>
   开启或关闭自动昵称更新功能
   开启后每分钟自动更新一次，关闭后昵称保持当前状态不变
@@ -181,7 +180,7 @@ interface ConfigData {
 
 // === 数据管理层 ===
 class DataManager {
-  private static db: Awaited<ReturnType<typeof JSONFilePreset<ConfigData>>> | null = null;
+  private static db: Awaited<ReturnType<typeof openStore<ConfigData>>> | null = null;
   private static initPromise: Promise<void> | null = null;
 
   private static async init(): Promise<void> {
@@ -190,7 +189,7 @@ class DataManager {
 
     this.initPromise = (async () => {
       const dbPath = path.join(createDirectoryInAssets("autochangename"), "autochangename.json");
-      this.db = await JSONFilePreset<ConfigData>(dbPath, { users: {}, random_texts: [] });
+      this.db = await openStore<ConfigData>(dbPath, { users: {}, random_texts: [] });
       console.log("[AutoChangeName] 数据库初始化成功");
     })();
     
@@ -498,25 +497,41 @@ class NameManager {
     const profile = await this.getCurrentProfile();
     if (!profile) return false;
 
+    // 只更新「原始昵称」基准；绝不能整表重置，否则 acn save 会丢掉 weather/style/order 等配置
+    const existing = await DataManager.getUserSettings(userId);
+    const cleanedFirst = this.cleanTimeFromName(profile.firstName);
+    const cleanedLast = this.cleanTimeFromName(profile.lastName) || null;
+
+    if (existing) {
+      const settings: UserSettings = {
+        ...existing,
+        user_id: userId,
+        original_first_name: cleanedFirst,
+        original_last_name: cleanedLast,
+        // 重新锚定原始昵称时不强制关自动更新；是否启用由用户 on/off 决定
+      };
+      return await DataManager.saveUserSettings(settings);
+    }
+
     const settings: UserSettings = {
       user_id: userId,
       timezone: "Asia/Shanghai",
-      original_first_name: this.cleanTimeFromName(profile.firstName),
-      original_last_name: this.cleanTimeFromName(profile.lastName) || null,
+      original_first_name: cleanedFirst,
+      original_last_name: cleanedLast,
       is_enabled: false,
       mode: "time",
       last_update: null,
       text_index: 0,
-      show_clock_emoji: false,  // 默认关闭时钟emoji
-      show_time: true,          // 默认开启时间显示
-      show_timezone: false,     // 默认关闭时区显示  
-      timezone_format: "GMT",  // 默认时区格式
-      display_order: "name,time", // 默认只显示姓名和时间
+      show_clock_emoji: false,
+      show_time: true,
+      show_timezone: false,
+      timezone_format: "GMT",
+      display_order: "name,time",
       weather_enabled: false,
       weather_location: "",
       weather_compact: "",
       weather_cache_ts: 0,
-      text_style: "normal"
+      text_style: "normal",
     };
 
     return await DataManager.saveUserSettings(settings);
@@ -787,67 +802,90 @@ class NameManager {
     const cleanFirstName = settings.original_first_name || "";
     const cleanLastName = settings.original_last_name;
     const currentTime = this.formatTime(settings.timezone);
-    
+
+    // 开关决定「是否显示」；display_order 只决定「顺序」。
+    // 旧逻辑把 display_order 当白名单，默认 "name,time" 会吞掉 weather/emoji/timezone 等开关。
+    const comps = settings.displayComponents;
+    const hasCompList = Array.isArray(comps) && comps.length > 0;
+    const inComp = (c: string) => !hasCompList || comps!.includes(c);
+
+    const wantTime =
+      settings.show_time !== false && inComp("time");
+    const wantEmoji = !!settings.show_clock_emoji;
+    const wantTimezone = !!settings.show_timezone;
+    const wantWeather = !!(settings.weather_enabled && settings.weather_location);
+    // text：mode text/both，或 displayComponents 含 text
+    const wantText =
+      (hasCompList && comps!.includes("text")) ||
+      (!hasCompList && (settings.mode === "text" || settings.mode === "both"));
+
     const components: { [key: string]: string } = {
       name: cleanFirstName,
-      time: currentTime,
-      text: '',
-      emoji: settings.show_clock_emoji ? this.getClockEmoji(settings.timezone) : '',
-      timezone: settings.show_timezone ? this.getTimezoneDisplay(settings.timezone, settings.timezone_format) : '',
-      weather: ''
+      time: wantTime ? currentTime : "",
+      text: "",
+      emoji: wantEmoji ? this.getClockEmoji(settings.timezone) : "",
+      timezone: wantTimezone
+        ? this.getTimezoneDisplay(settings.timezone, settings.timezone_format)
+        : "",
+      weather: "",
     };
 
-    if (settings.mode === "text" || settings.mode === "both") {
+    if (wantText) {
       const texts = await DataManager.getRandomTexts();
       if (texts.length > 0) {
         components.text = texts[settings.text_index % texts.length];
       }
     }
 
-    if (settings.weather_enabled && settings.weather_location) {
+    if (wantWeather && settings.weather_location) {
       components.weather = await this.getWeatherCompact(settings);
     }
 
-    const enabledComponents = this.getEnabledComponents(settings);
-    
-    let displayOrder: string[];
-    if (settings.display_order) {
-      displayOrder = settings.display_order.split(',').map(s => s.trim());
-      
-      if (settings.show_timezone && !displayOrder.includes('timezone')) {
-        const timeIndex = displayOrder.indexOf('time');
-        if (timeIndex !== -1) displayOrder.splice(timeIndex + 1, 0, 'timezone');
-        else displayOrder.push('timezone');
-      }
-      
-      if (settings.show_clock_emoji && !displayOrder.includes('emoji')) {
-        displayOrder.push('emoji');
-      }
+    // 已启用的组件集合（用于补齐 order 中缺失的项）
+    const enabled: string[] = ["name"];
+    if (wantText) enabled.push("text");
+    if (wantTime) enabled.push("time");
+    if (wantWeather) enabled.push("weather");
+    if (wantEmoji) enabled.push("emoji");
+    if (wantTimezone) enabled.push("timezone");
 
-      if (settings.weather_enabled && settings.weather_location && !displayOrder.includes('weather')) {
-        const timezoneIndex = displayOrder.indexOf('timezone');
-        const timeIndex = displayOrder.indexOf('time');
-        if (timezoneIndex !== -1) displayOrder.splice(timezoneIndex + 1, 0, 'weather');
-        else if (timeIndex !== -1) displayOrder.splice(timeIndex + 1, 0, 'weather');
-        else displayOrder.push('weather');
+    let displayOrder: string[];
+    if (settings.display_order && settings.display_order.trim()) {
+      const seen = new Set<string>();
+      displayOrder = settings.display_order
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((c) => {
+          if (!c || seen.has(c)) return false;
+          seen.add(c);
+          return true;
+        })
+        // order 里有但开关关着的 → 跳过；开关开着但不在 order → 后面 append
+        .filter((c) => enabled.includes(c));
+      for (const c of enabled) {
+        if (!seen.has(c)) {
+          displayOrder.push(c);
+          seen.add(c);
+        }
       }
-      
-      displayOrder = ["name", ...displayOrder.filter(comp => enabledComponents.includes(comp))];
     } else {
-      displayOrder = ["name", ...enabledComponents];
+      displayOrder = ["name", ...this.getEnabledComponents(settings)];
+      // 去重保序
+      const seen = new Set<string>();
+      displayOrder = displayOrder.filter((c) => (seen.has(c) ? false : (seen.add(c), true)));
     }
 
     const finalParts = displayOrder
       .map((comp: string) => {
         const value = components[comp];
         if (!value || value.length === 0) return "";
-        return comp === 'name' ? value : this.applyTextStyle(value, settings.text_style || "normal");
+        return comp === "name" ? value : this.applyTextStyle(value, settings.text_style || "normal");
       })
       .filter((part: string) => part && part.length > 0);
-    
+
     return {
-      firstName: finalParts.join(' ') || cleanFirstName,
-      lastName: cleanLastName
+      firstName: finalParts.join(" ") || cleanFirstName,
+      lastName: cleanLastName,
     };
   }
 
@@ -1050,7 +1088,7 @@ class AutoChangeNamePlugin extends Plugin {
           case "off": case "disable": await this.handleToggle(msg, userId, false); break;
           case "mode": await this.handleMode(msg, userId); break;
           case "status": await this.handleStatus(msg); break;
-          case "text": await this.handleText(msg, args.slice(1)); break;
+          case "text": await this.handleText(msg, userId, args.slice(1)); break;
           case "tz": case "timezone": await this.handleTimezone(msg, userId, args.slice(1)); break;
           case "update": case "now": await this.handleUpdate(msg, userId); break;
           case "reset": await this.handleReset(msg, userId); break;
@@ -1060,6 +1098,7 @@ class AutoChangeNamePlugin extends Plugin {
           case "weather": await this.handleWeather(msg, userId, args.slice(1)); break;
           case "style": await this.handleTextStyle(msg, userId, args.slice(1)); break;
           case "time": await this.handleTimeToggle(msg, userId, args.slice(1)); break;
+          case "show": await this.handleShow(msg, userId, args.slice(1)); break;
           default:
             await msg.edit({
               text: `❌ <b>未知命令</b>\n\n未知的子命令: <code>${htmlEscape(sub)}</code>\n\n输入 <code>${mainPrefix}acn</code> 查看帮助。`,
@@ -1092,7 +1131,7 @@ class AutoChangeNamePlugin extends Plugin {
         });
       } else if (settings) {
         await msg.edit({
-          text: `✅ <b>昵称已重新保存</b>\n\n<b>姓名:</b> <code>${htmlEscape(settings.original_first_name || "")}</code>\n<b>姓氏:</b> <code>${htmlEscape(settings.original_last_name || "(空)")}</code>`,
+          text: `✅ <b>原始昵称已更新</b>（其它配置保留）\n\n<b>姓名:</b> <code>${htmlEscape(settings.original_first_name || "")}</code>\n<b>姓氏:</b> <code>${htmlEscape(settings.original_last_name || "(空)")}</code>\n\n天气/样式/顺序/开关等设置不会被 save 清空。`,
           parseMode: "html"
         });
       }
@@ -1117,7 +1156,14 @@ class AutoChangeNamePlugin extends Plugin {
         await nameManager.updateUserProfile(userId, true);
         await msg.edit({ text: `✅ <b>动态昵称已启用</b>\n\n🕐 当前时区: <code>${settings.timezone}</code>\n📝 显示模式: <code>${settings.mode}</code>\n⏰ 更新频率: 每分钟`, parseMode: "html" });
       } else {
-        await msg.edit({ text: `✅ <b>动态昵称已禁用</b>`, parseMode: "html" });
+        // 关闭自动更新：停止调度器、恢复原始昵称
+        const stillEnabled = await DataManager.getAllEnabledUsers();
+        if (stillEnabled.length === 0) nameManager.stopAutoUpdate();
+        try {
+          const client = await getGlobalClient();
+          if (client) await client.invoke(new Api.account.UpdateProfile({ firstName: settings.original_first_name || "", lastName: settings.original_last_name || undefined }));
+        } catch {}
+        await msg.edit({ text: `✅ <b>动态昵称已禁用</b>\n已恢复原始昵称`, parseMode: "html" });
       }
     } else {
       await msg.edit({ text: "❌ 设置保存失败", parseMode: "html" });
@@ -1229,9 +1275,49 @@ class AutoChangeNamePlugin extends Plugin {
     });
   }
 
-  private async handleText(msg: Api.Message, args: string[]): Promise<void> {
-    const action = args[0] || "";
+  private async handleText(msg: Api.Message, userId: number, args: string[]): Promise<void> {
+    const action = (args[0] || "").toLowerCase();
     const texts = await DataManager.getRandomTexts();
+
+    // acn text on/off — 开关文案显示（此前误走文案库管理，无法切换）
+    if (action === "on" || action === "off") {
+      const settings = await requireSettings(userId, msg);
+      if (!settings) return;
+      if (action === "on") {
+        settings.mode = settings.show_time === false ? "text" : "both";
+        if (Array.isArray(settings.displayComponents) && !settings.displayComponents.includes("text")) {
+          settings.displayComponents = [...settings.displayComponents, "text"];
+        }
+      } else {
+        // off: 关掉文案，保留时间模式
+        settings.mode = "time";
+        if (Array.isArray(settings.displayComponents)) {
+          settings.displayComponents = settings.displayComponents.filter((c) => c !== "text");
+        }
+      }
+      // 若 display_order 存在且开启文案但不含 text，追加
+      if (action === "on" && settings.display_order && !settings.display_order.split(/[,\s]+/).map(s => s.trim()).includes("text")) {
+        settings.display_order = `${settings.display_order},text`;
+      }
+      if (action === "off" && settings.display_order) {
+        settings.display_order = settings.display_order
+          .split(",")
+          .map((s) => s.trim())
+          .filter((c) => c && c !== "text")
+          .join(",");
+      }
+      if (await DataManager.saveUserSettings(settings)) {
+        if (settings.is_enabled) await nameManager.updateUserProfile(userId, true);
+        if (action === "on") {
+          await msg.edit({ text: `✅ <b>随机文案已开启</b>\n模式: <code>${settings.mode}</code>`, parseMode: "html" });
+        } else {
+          await msg.edit({ text: `✅ <b>随机文案已关闭</b>`, parseMode: "html" });
+        }
+      } else {
+        await msg.edit({ text: "❌ 设置保存失败", parseMode: "html" });
+      }
+      return;
+    }
 
     if (action === "add") {
       // Extract text after "acn text add" - join remaining args
@@ -1274,7 +1360,7 @@ class AutoChangeNamePlugin extends Plugin {
     } else if (action === "clear") {
       if (await DataManager.saveRandomTexts([])) await msg.edit({ text: "✅ 所有文本已清空", parseMode: "html" });
     } else {
-      await msg.edit({ text: `❌ <b>命令格式错误</b>\n请使用 add, del, list, clear`, parseMode: "html" });
+      await msg.edit({ text: `❌ <b>命令格式错误</b>\n请使用 add, del, list, clear, on, off`, parseMode: "html" });
     }
   }
 
@@ -1390,6 +1476,24 @@ America/New_York
     const action = args[0]?.toLowerCase();
     if (action === "on" || action === "off") {
       (settings as any)[options.key] = action === "on";
+      // 同步 display_order：开则确保组件在顺序中，关则移出
+      const keyToComp: Record<string, string> = {
+        show_time: "time",
+        show_clock_emoji: "emoji",
+        show_timezone: "timezone",
+        weather_enabled: "weather",
+      };
+      const comp = keyToComp[String(options.key)];
+      if (comp && settings.display_order) {
+        const parts = settings.display_order.split(",").map((s) => s.trim()).filter(Boolean);
+        if (action === "on") {
+          if (!parts.includes(comp)) parts.push(comp);
+        } else {
+          const idx = parts.indexOf(comp);
+          if (idx >= 0) parts.splice(idx, 1);
+        }
+        settings.display_order = parts.join(",");
+      }
       if (await DataManager.saveUserSettings(settings)) {
         if (settings.is_enabled) await nameManager.updateUserProfile(userId, true);
         await msg.edit({ text: `<b>${options.settingName}已${action === "on" ? "开启" : "关闭"}</b>`, parseMode: "html" });
@@ -1446,6 +1550,17 @@ America/New_York
       settings.weather_compact = "";
       settings.weather_cache_ts = 0;
     }
+    // 同步 display_order，避免默认 name,time 把天气挡掉
+    if (settings.display_order) {
+      const parts = settings.display_order.split(",").map((s) => s.trim()).filter(Boolean);
+      if (settings.weather_enabled) {
+        if (!parts.includes("weather")) parts.push("weather");
+      } else {
+        const i = parts.indexOf("weather");
+        if (i >= 0) parts.splice(i, 1);
+      }
+      settings.display_order = parts.join(",");
+    }
 
     if (await DataManager.saveUserSettings(settings)) {
       if (settings.is_enabled) await nameManager.updateUserProfile(userId, true);
@@ -1460,19 +1575,48 @@ America/New_York
     if (!settings) return;
 
     if (args.length === 0) {
-      return void await msg.edit({ text: `📋 <b>当前显示顺序</b>\n<code>${settings.display_order || "默认"}</code>\n使用 <code>${mainPrefix}acn order name,time,text...</code> 调整`, parseMode: "html" });
+      return void await msg.edit({ text: `📋 <b>当前显示顺序</b>\n<code>${settings.display_order || "默认"}</code>\n使用 <code>${mainPrefix}acn order time,name,weather...</code> 调整`, parseMode: "html" });
     }
 
-    const newOrder = args.join("").toLowerCase();
+    // Accept "time,name" / "time, name" / "time name" (comma or space separated)
     const valid = ["name", "text", "time", "weather", "emoji", "timezone"];
-    const invalid = newOrder.split(",").map(s => s.trim()).filter(c => !valid.includes(c));
-    
-    if (invalid.length > 0) return void await msg.edit({ text: `❌ 无效组件: <code>${invalid.join(", ")}</code>`, parseMode: "html" });
+    const parts = args
+      .join(" ")
+      .toLowerCase()
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const invalid = parts.filter((c) => !valid.includes(c));
+    if (invalid.length > 0) {
+      return void await msg.edit({
+        text: `❌ 无效组件: <code>${invalid.join(", ")}</code>\n可用: ${valid.join(", ")}`,
+        parseMode: "html",
+      });
+    }
+    if (parts.length === 0) {
+      return void await msg.edit({ text: "❌ 顺序不能为空", parseMode: "html" });
+    }
+
+    // de-dupe preserve order
+    const seen = new Set<string>();
+    const ordered = parts.filter((c) => (seen.has(c) ? false : (seen.add(c), true)));
+    const newOrder = ordered.join(",");
 
     settings.display_order = newOrder;
+    // Keep toggle flags in sync so status UI and legacy paths match order
+    settings.show_time = ordered.includes("time");
+    settings.show_clock_emoji = ordered.includes("emoji");
+    settings.show_timezone = ordered.includes("timezone");
+    if (ordered.includes("weather")) {
+      settings.weather_enabled = true;
+    }
+
     if (await DataManager.saveUserSettings(settings)) {
       if (settings.is_enabled) await nameManager.updateUserProfile(userId, true);
-      await msg.edit({ text: `✅ <b>显示顺序已更新为:</b>\n<code>${newOrder}</code>`, parseMode: "html" });
+      await msg.edit({
+        text: `✅ <b>显示顺序已更新为:</b>\n<code>${newOrder}</code>\n\n预览将按此顺序拼接（空值组件自动跳过）`,
+        parseMode: "html",
+      });
     } else {
       await msg.edit({ text: "❌ 设置保存失败", parseMode: "html" });
     }
@@ -1502,6 +1646,8 @@ America/New_York
       if (client) await client.invoke(new Api.account.UpdateProfile({ firstName: settings.original_first_name || "", lastName: settings.original_last_name || undefined }));
       settings.is_enabled = false;
       await DataManager.saveUserSettings(settings);
+      const stillEnabled = await DataManager.getAllEnabledUsers();
+      if (stillEnabled.length === 0) nameManager.stopAutoUpdate();
       await msg.edit({ text: "✅ <b>已恢复原始昵称并禁用自动更新</b>", parseMode: "html" });
     } catch {
       await msg.edit({ text: "❌ 重置失败", parseMode: "html" });
@@ -1527,6 +1673,64 @@ America/New_York
   destroy(): void {
     nameManager.cleanup();
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+        id: "autochangename",
+        title: "autochangename",
+        description: "自动更改群名称配置",
+        category: "插件配置",
+        icon: "✏️",
+        getSchema: (): PanelSettingField[] => [
+          {
+                "key": "enabled",
+                "label": "启用",
+                "type": "boolean"
+          },
+          {
+                "key": "interval",
+                "label": "间隔 (分钟)",
+                "type": "number",
+                "min": 60,
+                "max": 43200,
+                "default": 1440
+          },
+          {
+                "key": "format",
+                "label": "名称格式",
+                "type": "string",
+                "default": "{time} - {name}",
+                "description": "支持变量 {time} 时间, {name} 群名称, {date} 日期"
+          },
+          {
+                "key": "timezone",
+                "label": "时区",
+                "type": "select",
+                "options": [
+                      { "value": "Asia/Shanghai", "label": "中国标准时间 (UTC+8)" },
+                      { "value": "Asia/Tokyo", "label": "日本标准时间 (UTC+9)" },
+                      { "value": "Asia/Singapore", "label": "新加坡时间 (UTC+8)" },
+                      { "value": "America/New_York", "label": "东部时间 (UTC-5)" },
+                      { "value": "America/Los_Angeles", "label": "太平洋时间 (UTC-8)" },
+                      { "value": "Europe/London", "label": "伦敦时间 (UTC+0)" },
+                      { "value": "Europe/Berlin", "label": "柏林时间 (UTC+1)" },
+                      { "value": "Australia/Sydney", "label": "悉尼时间 (UTC+10)" },
+                      { "value": "Pacific/Auckland", "label": "奥克兰时间 (UTC+12)" },
+                      { "value": "UTC", "label": "协调世界时 (UTC+0)" }
+                ],
+                "default": "Asia/Shanghai"
+          }
+    ],
+        getValues: async (): Promise<Record<string, unknown>> => {
+          const db = await openStore<any>(path.join(createDirectoryInAssets("autochangename"), "config.json"), {} as any);
+          return db.data as Record<string, unknown>;
+        },
+        setValues: async (patch: Record<string, unknown>): Promise<void> => {
+          const db = await openStore<any>(path.join(createDirectoryInAssets("autochangename"), "config.json"), {} as any);
+          Object.assign(db.data, patch);
+          await db.write();
+        },
+      };
 }
 
 const plugin = new AutoChangeNamePlugin();

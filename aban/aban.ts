@@ -1,19 +1,53 @@
 import { Plugin } from "@utils/pluginBase";
-import { getCurrentGenerationContext } from "@utils/globalClient";
+import { getCurrentGenerationContext } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api, TelegramClient } from "teleproto";
-import { Low } from "lowdb";
-import { JSONFile } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import bigInt from "big-integer";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
+import { npm_install } from "@utils/npm_install";
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
+// p-limit 是 ESM-only，必须动态加载
+let pLimit: typeof import("p-limit").default;
+let pLimitReady: Promise<void> | null = null;
+async function ensurePLimit(): Promise<typeof pLimit> {
+  if (pLimit) return pLimit;
+  if (!pLimitReady) {
+    pLimitReady = (async () => {
+      try {
+        npm_install("p-limit");
+      } catch {}
+      pLimit = (await import("p-limit")).default;
+    })();
+  }
+  await pLimitReady;
+  return pLimit;
+}
+
+// 解析 FLOOD_WAIT 错误中的等待秒数；非 flood 错返回 null
+function getFloodWaitSeconds(error: unknown): number | null {
+  const msg = error instanceof Error ? error.message : String(error || "");
+  // teleproto 抛出的 RPCError 里通常带 "FLOOD_WAIT_X" 或 "wait of N seconds"
+  let m = msg.match(/FLOOD_WAIT_(\d+)/);
+  if (m) return parseInt(m[1], 10);
+  m = msg.match(/wait of (\d+) seconds?/i);
+  if (m) return parseInt(m[1], 10);
+  // teleproto FloodWaitError 的 seconds 字段
+  const seconds = (error as any)?.seconds;
+  if (typeof seconds === "number" && Number.isFinite(seconds)) return seconds;
+  return null;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 // ==================== 配置常量 ====================
 const CONFIG = {
@@ -33,19 +67,14 @@ const HELP_TEXT = `<b>封禁管理</b>
 <code>${mainPrefix}unban</code> 解封
 <code>${mainPrefix}mute [time]</code> 禁言 (如 60s/5m/1h/1d，不填则永久)
 <code>${mainPrefix}unmute</code> 解禁言
-<code>${mainPrefix}sb</code> 批量封禁
-<code>${mainPrefix}unsb</code> 批量解封
-<code>${mainPrefix}refresh</code> 刷新
+<code>${mainPrefix}sb</code> 批量封禁（仅有管理权的群）
+<code>${mainPrefix}unsb</code> 批量解封（仅有管理权的群）
+<code>${mainPrefix}refresh</code> 刷新管理群缓存
 
-回复消息或@用户名`;
+目标：回复消息 / <code>@用户名</code> / <code>用户ID</code>
+<code>用户ID</code> 不要求对方在当前群；会从会话缓存与管理群解析`;
 
 // ==================== 工具函数 ====================
-const htmlEscape = (text: string): string =>
-  text.replace(/[&<>"']/g, m => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;',
-    '"': '&quot;', "'": '&#x27;'
-  }[m] || m));
-
 // 解析时间字符串
 function parseTimeString(timeStr?: string): number {
   if (!timeStr) return 0; // 无参数返回0（永久）
@@ -67,7 +96,7 @@ type CacheData = {
 };
 
 class CacheManager {
-  private db: Low<CacheData> | null = null;
+  private db: Store<CacheData> | null = null;
   private static instance: CacheManager;
   private initPromise: Promise<void>;
 
@@ -87,8 +116,7 @@ class CacheManager {
       createDirectoryInAssets("aban"),
       CONFIG.CACHE_DB_NAME
     );
-    const adapter = new JSONFile<CacheData>(dbPath);
-    this.db = new Low(adapter, { cache: {} });
+    this.db = await openStore<CacheData>(dbPath, { cache: {} });
     await this.db.read();
     if (!this.db.data) {
       this.db.data = { cache: {} };
@@ -128,15 +156,22 @@ type ResolvedTarget = {
 };
 
 class UserResolver {
+  private static isMetaFlag(arg: string): boolean {
+    const a = arg.trim().toLowerCase();
+    return a === "true" || a === "false" || a === "confirm";
+  }
+
   static async resolveTarget(
     client: TelegramClient,
     message: Api.Message,
     args: string[]
   ): Promise<ResolvedTarget> {
+    // true/false 是确认位，不是目标；`.sb true` 应回落到回复消息
+    const targetArgs = args.filter((a) => !this.isMetaFlag(a));
+
     // 从参数解析
-    if (args.length > 0) {
-      const target = args[0];
-      return await this.resolveFromString(client, message, target);
+    if (targetArgs.length > 0) {
+      return await this.resolveFromString(client, message, targetArgs[0]);
     }
     
     // 从回复消息解析
@@ -186,20 +221,16 @@ class UserResolver {
         };
       }
       
-      // 纯数字 ID
+      // 纯数字 ID（不要求目标在当前聊天）
       if (/^-?\d+$/.test(target)) {
         const userId = parseInt(target, 10);
-        const entity = await this.safeGetEntity(client, userId);
-        const participant = entity
-          ? await this.safeGetInputEntity(client, entity)
-          : await this.resolveParticipantFromContext(client, message, userId);
-
+        const resolved = await this.resolveNumericUser(client, message, userId);
         return {
-          user: entity,
+          user: resolved.user,
           uid: userId,
-          participant,
+          participant: resolved.participant,
           source: "numeric",
-          resolutionError: participant ? undefined : "TARGET_ENTITY_UNRESOLVABLE",
+          resolutionError: resolved.participant ? undefined : "TARGET_ENTITY_UNRESOLVABLE",
           chatType: this.getChatType(message),
         };
       }
@@ -259,6 +290,10 @@ class UserResolver {
 
     if ((message as any).isChannel) {
       try {
+        // 优先 getParticipant(accessHash=0)：目标是成员/可解析时一次成功，且不要求“当前页”
+        const viaPart = await this.resolveUserViaGetParticipant(client, chat, userId);
+        if (viaPart) return viaPart;
+
         let offset = 0;
         const limit = 200;
         for (let i = 0; i < 5; i++) {
@@ -320,6 +355,162 @@ class UserResolver {
     }
 
     return undefined;
+  }
+
+  /**
+   * 按用户数字 ID 解析 InputPeer。
+   * 目标不必在当前聊天：本地缓存 → 当前群 → 跨管理群 getParticipant → 频道 accessHash=0 试探。
+   */
+  private static async resolveNumericUser(
+    client: TelegramClient,
+    message: Api.Message,
+    userId: number,
+  ): Promise<{ user: any; participant?: any }> {
+    let entity = await this.safeGetEntity(client, userId);
+    let participant = entity
+      ? await this.safeGetInputEntity(client, entity)
+      : await this.safeGetInputEntity(client, userId);
+
+    if (!participant) {
+      participant = await this.resolveParticipantFromContext(client, message, userId, entity);
+    }
+
+    // 当前频道/超群：getParticipant(accessHash=0) 可回填实体（即使目标已不在群，有时仍可）
+    if (!participant && (message as any).isChannel) {
+      participant = await this.resolveUserViaGetParticipant(client, (message as any).peerId, userId);
+      if (!entity && participant) {
+        entity = await this.safeGetEntity(client, userId);
+      }
+    }
+
+    if (!participant) {
+      const cross = await this.resolveUserAcrossManagedGroups(client, userId, (message as any).peerId);
+      if (cross.participant) {
+        participant = cross.participant;
+        if (!entity && cross.entity) entity = cross.entity;
+      }
+    }
+
+    // 频道/超群：仍无 hash 时用 accessHash=0 试探（预封禁场景）
+    if (!participant && (message as any).isChannel) {
+      try {
+        participant = new Api.InputPeerUser({
+          userId: bigInt(userId),
+          accessHash: bigInt(0),
+        });
+      } catch {
+        participant = undefined;
+      }
+    }
+
+    return { user: entity, participant };
+  }
+
+  /** 频道内用裸 userId + accessHash 0 解析成员 */
+  private static async resolveUserViaGetParticipant(
+    client: TelegramClient,
+    chat: any,
+    userId: number,
+  ): Promise<any | undefined> {
+    if (!chat || !userId) return undefined;
+    try {
+      const res: any = await client.invoke(
+        new Api.channels.GetParticipant({
+          channel: chat,
+          participant: new Api.InputPeerUser({
+            userId: bigInt(userId),
+            accessHash: bigInt(0),
+          }),
+        })
+      );
+      const matched = (res?.users || []).find((u: any) => Number(u?.id) === userId);
+      if (matched) {
+        return await this.safeGetInputEntity(client, matched);
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * 在管理群中按 userId 解析实体；目标不必与命令同群。
+   */
+  private static async resolveUserAcrossManagedGroups(
+    client: TelegramClient,
+    userId: number,
+    excludePeer?: any,
+  ): Promise<{ participant?: any; entity?: any }> {
+    if (!userId) return {};
+    let groups: ManagedGroup[] = [];
+    try {
+      groups = await GroupManager.getManagedGroups(client);
+    } catch {
+      return {};
+    }
+    if (!groups.length) return {};
+
+    const excludeId = excludePeer
+      ? Number(
+          excludePeer?.channelId ??
+            excludePeer?.chatId ??
+            excludePeer?.userId ??
+            excludePeer?.id ??
+            0,
+        )
+      : 0;
+
+    const ordered = [
+      ...groups.filter((g) => g.kind === "channel"),
+      ...groups.filter((g) => g.kind === "chat"),
+    ];
+
+    const limit = (await ensurePLimit())(6);
+    let found: { participant?: any; entity?: any } = {};
+
+    await Promise.all(
+      ordered.map((group) =>
+        limit(async () => {
+          if (found.participant) return;
+          if (excludeId && Number(group.id) === excludeId) return;
+          try {
+            if (group.kind === "channel") {
+              const channel = await resolveChannelInput(client, group);
+              const res: any = await client.invoke(
+                new Api.channels.GetParticipant({
+                  channel: channel as any,
+                  participant: new Api.InputPeerUser({
+                    userId: bigInt(userId),
+                    accessHash: bigInt(0),
+                  }),
+                })
+              );
+              const matched = (res?.users || []).find((u: any) => Number(u?.id) === userId);
+              if (matched && !found.participant) {
+                const input = await this.safeGetInputEntity(client, matched);
+                if (input) found = { participant: input, entity: matched };
+              }
+              return;
+            }
+
+            const full: any = await client.invoke(
+              new Api.messages.GetFullChat({
+                chatId: bigInt(Math.abs(Number(group.id))),
+              })
+            );
+            const matched = (full?.users || []).find((u: any) => Number(u?.id) === userId);
+            if (matched && !found.participant) {
+              const input = await this.safeGetInputEntity(client, matched);
+              if (input) found = { participant: input, entity: matched };
+            }
+          } catch {
+            // skip
+          }
+        }),
+      ),
+    );
+
+    return found;
   }
 
   static formatUser(user: any, userId: number): string {
@@ -394,7 +585,47 @@ type ManagedGroup = {
   id: number;
   title: string;
   kind: ChatKind;
+  // bigint 序列化为字符串。channel 必填；basic group 不需要
+  accessHash?: string;
 };
+
+/**
+ * 把 ManagedGroup 转成可以直接喂给 Api.channels.* 的 channel 参数。
+ * - channel 有 accessHash → 构造完整 InputChannel，直接走，不触发 GetChannels 兜底
+ * - channel 无 accessHash（旧缓存或未填）→ 通过 getInputEntity 让 teleproto 自行解析
+ * - basic group → 返回裸 id（调用方应通过 kind 分流到 messages.* 路径）
+ */
+async function resolveChannelInput(
+  client: TelegramClient,
+  group: ManagedGroup
+): Promise<any> {
+  if (group.kind !== 'channel') {
+    return group.id;
+  }
+  if (group.accessHash) {
+    return new Api.InputChannel({
+      channelId: bigInt(group.id),
+      accessHash: bigInt(group.accessHash),
+    });
+  }
+  // 兜底：让 teleproto 走自己的 entity cache / dialogs 解析
+  return await client.getInputEntity(group.id);
+}
+
+/**
+ * 把 ManagedGroup 转成 PermissionManager 那一组方法能识别的 chatId。
+ * - channel：返回 InputChannel（带 accessHash），走 Api.channels.GetParticipant
+ * - basic group：返回 PeerChat-like 对象，让 getChatKind/getBasicGroupChatId 走 chat 路径
+ */
+async function resolvePermissionTarget(
+  client: TelegramClient,
+  group: ManagedGroup
+): Promise<any> {
+  if (group.kind === 'chat') {
+    return { className: 'PeerChat', chatId: bigInt(group.id) };
+  }
+  return await resolveChannelInput(client, group);
+}
 
 class PermissionManager {
   private static getChatKind(chatId: any): ChatKind {
@@ -551,40 +782,65 @@ class GroupManager {
     return Array.from(dialogMap.values());
   }
 
+  /**
+   * teleproto Dialog.entity（Channel/Chat）自带 creator/adminRights，
+   * 比逐群 GetParticipant 更稳：无 RPC、无 accessHash 假阴性。
+   */
+  private static dialogHasManageRights(dialog: any): boolean {
+    const entity = dialog?.entity;
+    if (!entity) return false;
+    if (entity.creator) return true;
+    const rights = entity.adminRights;
+    if (!rights) return false;
+    return !!(rights.banUsers || rights.deleteMessages);
+  }
+
   static async getManagedGroups(
     client: TelegramClient
   ): Promise<ManagedGroup[]> {
-    const cached = await this.cache.get("managed_groups");
-    if (cached) return cached;
+    // v5: 用 dialog.entity.creator/adminRights 本地过滤（零 RPC）。
+    // v4 对每群 GetParticipant，易假阴性 → refresh 统计为 0；空数组也会被当成有效缓存。
+    const cached = await this.cache.get("managed_groups_v5");
+    if (cached && Array.isArray(cached) && cached.length > 0) return cached;
 
     const groups: ManagedGroup[] = [];
     
     try {
       const dialogs = await this.getAllManageableDialogs(client);
-      
-      const checkPromises = dialogs.map(async (dialog: any) => {
-        if (dialog.isChannel || dialog.isGroup) {
-          const hasPermission = await PermissionManager.checkAdminPermission(
-            client,
-            dialog.entity
-          );
-          
-          if (hasPermission) {
-            return {
-              id: Number(dialog.id),
-              title: dialog.title || "Unknown",
-              kind: dialog.isGroup && !dialog.isChannel ? 'chat' as const : 'channel' as const,
-            };
-          }
+
+      let skippedNoRights = 0;
+      for (const dialog of dialogs || []) {
+        if (!(dialog.isChannel || dialog.isGroup)) continue;
+        if (!this.dialogHasManageRights(dialog)) {
+          skippedNoRights++;
+          continue;
         }
-        return null;
-      });
-      
-      const results = await Promise.all(checkPromises);
-      groups.push(...results.filter((g: any): g is ManagedGroup => g !== null));
+        const isChannel = !(dialog.isGroup && !dialog.isChannel);
+        const rawHash = isChannel ? dialog.entity?.accessHash : undefined;
+        const accessHash = rawHash != null ? String(rawHash) : undefined;
+        // ⚠️ dialog.id 是 marked id；API 需要 entity 上的 raw 正数 id
+        const rawId = Number(dialog.entity?.id ?? dialog.id);
+        if (!Number.isFinite(rawId) || rawId === 0) continue;
+        groups.push({
+          id: rawId,
+          title: dialog.title || "Unknown",
+          kind: isChannel ? 'channel' as const : 'chat' as const,
+          accessHash,
+        });
+      }
+      console.log(
+        `[GroupManager] 有管理权群组 ${groups.length}/${(dialogs || []).length}（本地 adminRights 过滤，跳过无权限 ${skippedNoRights}）`
+      );
       
       try {
-        await this.cache.set("managed_groups", groups);
+        await this.cache.set("managed_groups_v5", groups);
+        // 作废可能被假阴性写空的 v4
+        try {
+          await this.cache.set("managed_groups_v4", []);
+        } catch {}
+        try {
+          await this.cache.set("managed_groups_v3", []);
+        } catch {}
       } catch (cacheError) {
         console.error(`[GroupManager] 缓存群组失败: ${cacheError}`);
       }
@@ -631,8 +887,19 @@ class BanManager {
 
   private static getErrorReason(error: unknown): string {
     const message = error instanceof Error ? error.message : String(error || "UNKNOWN_ERROR");
-    const match = message.match(/[A-Z_]{3,}/);
-    return match?.[0] || message;
+    // 优先取 Telegram RPC 错误码；勿用 /[A-Z_]{3,}/ 以免命中 "Telegram API error" 里的 API
+    const rpcCodes = message.match(/\b[A-Z][A-Z0-9_]{4,}\b/g) || [];
+    const skip = new Set(["TELEGRAM", "ERROR", "UNKNOWN", "UNKNOWN_ERROR"]);
+    for (const code of rpcCodes) {
+      if (skip.has(code)) continue;
+      if (code === "API") continue;
+      return code;
+    }
+    const textField = (error as any)?.text;
+    if (typeof textField === "string" && /^[A-Z][A-Z0-9_]{3,}$/.test(textField)) {
+      return textField;
+    }
+    return message.slice(0, 80) || "UNKNOWN_ERROR";
   }
 
   private static getChatKind(chatId: any): ChatKind {
@@ -851,59 +1118,75 @@ class BanManager {
       embedLinks: true,
     });
     
-    const taskPromises = groups.map((group) => {
-      const request = group.kind === 'chat'
-        ? client.invoke(
+    const limit = (await ensurePLimit())(4);
+
+    const runOne = async (
+      group: ManagedGroup
+    ): Promise<
+      | { success: true; group: ManagedGroup }
+      | { success: false; group: ManagedGroup; reason: string }
+    > => {
+      const buildRequest = async (): Promise<any> => {
+        if (group.kind === 'chat') {
+          return client.invoke(
             new Api.messages.DeleteChatUser({
               chatId: bigInt(this.getBasicGroupChatId(group.id)),
               userId: resolvedParticipant,
             })
-          )
-        : client.invoke(
-            new Api.channels.EditBanned({
-              channel: group.id,
-              participant: resolvedParticipant,
-              bannedRights: rights,
-            })
           );
+        }
+        const channelInput = await resolveChannelInput(client, group);
+        return client.invoke(
+          new Api.channels.EditBanned({
+            channel: channelInput,
+            participant: resolvedParticipant,
+            bannedRights: rights,
+          })
+        );
+      };
 
-      return request
-        .then(() => ({ success: true as const, group }))
-        .catch((error: unknown) => ({
-          success: false as const,
-          group,
-          reason: this.getErrorReason(error),
-        }));
-    });
+      // 单组重试：FLOOD_WAIT 等待 ≤ 8s 时重试一次，其余错误直接返回
+      const attempt = async (retriesLeft: number): Promise<
+        | { success: true; group: ManagedGroup }
+        | { success: false; group: ManagedGroup; reason: string }
+      > => {
+        try {
+          await buildRequest();
+          return { success: true as const, group };
+        } catch (error) {
+          const floodSecs = getFloodWaitSeconds(error);
+          if (floodSecs !== null && floodSecs <= 8 && retriesLeft > 0) {
+            await sleep((floodSecs + 1) * 1000);
+            return attempt(retriesLeft - 1);
+          }
+          return {
+            success: false as const,
+            group,
+            reason: this.getErrorReason(error),
+          };
+        }
+      };
 
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('TIMEOUT')), 3000);
-    });
+      return attempt(1);
+    };
 
-    let results: Array<
+    const settled = await Promise.allSettled(
+      groups.map((group) => limit(() => runOne(group)))
+    );
+
+    const results: Array<
       | { success: true; group: ManagedGroup }
       | { success: false; group: ManagedGroup; reason: string }
-    >;
-    
-    try {
-      results = await Promise.race([
-        Promise.all(taskPromises),
-        timeoutPromise
-      ]);
-    } catch {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      const settled = await Promise.allSettled(taskPromises);
-      results = settled.map((result, index) => {
-        if (result.status === 'fulfilled') {
-          return result.value;
-        }
-        return {
-          success: false as const,
-          group: groups[index],
-          reason: this.getErrorReason(result.reason),
-        };
-      });
-    }
+    > = settled.map((result, index) => {
+      if (result.status === 'fulfilled') {
+        return result.value;
+      }
+      return {
+        success: false as const,
+        group: groups[index],
+        reason: this.getErrorReason(result.reason),
+      };
+    });
     
     let success = 0;
     let failed = 0;
@@ -918,7 +1201,7 @@ class BanManager {
         failedGroups.push(result.group.title);
         failureDetails.push({
           group: result.group,
-          reason: result.reason,
+          reason: (result as { reason: string }).reason,
         });
       }
     });
@@ -957,42 +1240,58 @@ class BanManager {
       untilDate: 0,
     });
 
-    const promises = groups.map(group => {
-      const request = group.kind === 'chat'
-        ? Promise.reject(new Error('BASIC_GROUP_ACTION_UNSUPPORTED'))
-        : client.invoke(
-            new Api.channels.EditBanned({
-              channel: group.id,
-              participant: resolvedParticipant,
-              bannedRights: rights,
-            })
-          );
+    const limit = (await ensurePLimit())(4);
 
-      return request.then(() => ({ success: true, group }))
-        .catch(() => ({ success: false, group }));
-    });
+    const runOne = async (
+      group: ManagedGroup
+    ): Promise<{ success: boolean; group: ManagedGroup }> => {
+      if (group.kind === 'chat') {
+        // 基础群不支持解封操作
+        return { success: false, group };
+      }
 
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('TIMEOUT')), 3000);
-    });
+      const buildRequest = async (): Promise<any> => {
+        const channelInput = await resolveChannelInput(client, group);
+        return client.invoke(
+          new Api.channels.EditBanned({
+            channel: channelInput,
+            participant: resolvedParticipant,
+            bannedRights: rights,
+          })
+        );
+      };
 
-    let results: Array<{ success: boolean; group: { id: number; title: string } }>;
-    
-    try {
-      results = await Promise.race([
-        Promise.all(promises),
-        timeoutPromise
-      ]);
-    } catch {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      const settled = await Promise.allSettled(promises);
-      results = settled.map((result, index) => {
+      const attempt = async (
+        retriesLeft: number
+      ): Promise<{ success: boolean; group: ManagedGroup }> => {
+        try {
+          await buildRequest();
+          return { success: true, group };
+        } catch (error) {
+          const floodSecs = getFloodWaitSeconds(error);
+          if (floodSecs !== null && floodSecs <= 8 && retriesLeft > 0) {
+            await sleep((floodSecs + 1) * 1000);
+            return attempt(retriesLeft - 1);
+          }
+          return { success: false, group };
+        }
+      };
+
+      return attempt(1);
+    };
+
+    const settled = await Promise.allSettled(
+      groups.map((group) => limit(() => runOne(group)))
+    );
+
+    const results: Array<{ success: boolean; group: ManagedGroup }> = settled.map(
+      (result, index) => {
         if (result.status === 'fulfilled') {
           return result.value;
         }
         return { success: false, group: groups[index] };
-      });
-    }
+      }
+    );
     
     let success = 0;
     let failed = 0;
@@ -1020,17 +1319,6 @@ class CommandHandlers {
     action: 'kick' | 'ban' | 'unban' | 'mute' | 'unmute'
   ): Promise<void> {
     try {
-      // 权限检查
-      const hasPermission = await PermissionManager.checkAdminPermission(
-        client,
-        message.peerId
-      );
-      
-      if (!hasPermission) {
-        await MessageManager.smartEdit(message, "❌ 无管理员权限");
-        return;
-      }
-
       // 解析参数
       const args = message.message?.split(" ").slice(1) || [];
       const { user, uid, participant, resolutionError, chatType } = await UserResolver.resolveTarget(client, message, args);
@@ -1043,7 +1331,7 @@ class CommandHandlers {
       const basicGroupActionAllowedWithoutParticipant = chatType === 'chat' && ['ban', 'kick'].includes(action);
       if (!participant && ['ban', 'unban', 'mute', 'unmute', 'kick'].includes(action) && !basicGroupActionAllowedWithoutParticipant) {
         const errorText = resolutionError === 'TARGET_ENTITY_UNRESOLVABLE'
-          ? '❌ 无法解析该目标的 Telegram 实体，请使用回复消息或 @用户名 后再试'
+          ? '❌ 无法解析该用户ID（会话未见过且不在管理群中）。可先回复其一则消息，或确认 ID 正确'
           : '❌ 获取用户失败';
         await MessageManager.smartEdit(message, errorText);
         return;
@@ -1146,7 +1434,7 @@ class CommandHandlers {
 
       if (!participant) {
         const errorText = resolutionError === 'TARGET_ENTITY_UNRESOLVABLE'
-          ? '❌ 无法解析该目标的 Telegram 实体，请先通过回复消息、@用户名或让该目标在当前会话中可见后再试'
+          ? '❌ 无法解析该用户ID（会话未见过且不在任一管理群中）。可先 `.refresh` 后重试，或回复其一则消息'
           : '❌ 获取用户失败';
         await MessageManager.smartEdit(message, errorText);
         return;
@@ -1160,12 +1448,23 @@ class CommandHandlers {
         return;
       }
 
-      let adminGroups = 0;
-      for (const group of groups) {
-        if (await PermissionManager.isTargetAdmin(client, group, uid)) {
-          adminGroups++;
-        }
-      }
+      // 权限检查：并发检查目标是否为管理员（使用 p-limit 控制并发避免 flood）
+      const checkLimit = (await ensurePLimit())(4);
+      const adminResults = await Promise.allSettled(
+        groups.map((group) =>
+          checkLimit(async () => {
+            try {
+              const target = await resolvePermissionTarget(client, group);
+              return await PermissionManager.isTargetAdmin(client, target, uid);
+            } catch {
+              return false;
+            }
+          })
+        )
+      );
+      const adminGroups = adminResults.filter(
+        (r) => r.status === 'fulfilled' && r.value
+      ).length;
 
       if (adminGroups > 0) {
         const hasConfirm = args.includes('true');
@@ -1209,14 +1508,39 @@ class CommandHandlers {
           ? banResult.value
           : { failureDetails: [], unresolved: true, unresolvedReason: 'UNKNOWN_ERROR' };
 
+        // 内部日志辅助：不含 HTML 转义的纯文本原因汇总
+        const summarizeReasonsPlain = (details: BatchGroupFailure[]): string => {
+          const counts = new Map<string, number>();
+          for (const item of details) {
+            counts.set(item.reason, (counts.get(item.reason) || 0) + 1);
+          }
+          return Array.from(counts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5)
+            .map(([reason, count]) => `${reason}×${count}`)
+            .join(', ');
+        };
+
         if (failureDetails.length > 0) {
-          console.error(`[sb] 封禁失败汇总: failed=${failureDetails.length}, unresolved=${unresolved ? 'yes' : 'no'}`);
+          console.warn(`[sb] 封禁失败汇总: failed=${failureDetails.length}, unresolved=${unresolved ? 'yes' : 'no'}, reasons=[${summarizeReasonsPlain(failureDetails)}]`);
         }
+
+        const summarizeReasons = (details: BatchGroupFailure[]): string => {
+          const counts = new Map<string, number>();
+          for (const item of details) {
+            counts.set(item.reason, (counts.get(item.reason) || 0) + 1);
+          }
+          return Array.from(counts.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([reason, count]) => `${htmlEscape(reason)}×${count}`)
+            .join('、');
+        };
 
         const failureSummary = unresolved
           ? `\n⚠️ 目标实体无法解析：${htmlEscape(unresolvedReason || 'UNKNOWN_ERROR')}`
           : failed > 0
-            ? `\n⚠️ 失败 ${failed} 个频道/群组，请查看日志获取详细原因`
+            ? `\n⚠️ 失败 ${failed} 个频道/群组（${summarizeReasons(failureDetails)}）`
             : '';
         const capabilityNote = hasBasicGroups
           ? `\nℹ️ 基础群仅支持移出现有成员，不支持对未入群目标提前封禁`
@@ -1259,13 +1583,12 @@ class CommandHandlers {
 
       if (!participant) {
         const errorText = resolutionError === 'TARGET_ENTITY_UNRESOLVABLE'
-          ? '❌ 无法解析该目标的 Telegram 实体，请先通过回复消息、@用户名或让该目标在当前会话中可见后再试'
+          ? '❌ 无法解析该用户ID（会话未见过且不在任一管理群中）。可先 `.refresh` 后重试，或回复其一则消息'
           : '❌ 获取用户失败';
         await MessageManager.smartEdit(message, errorText);
         return;
       }
 
-      let adminGroups = 0;
       const groups = await GroupManager.getManagedGroups(client);
       const hasBasicGroups = groups.some((group) => group.kind === 'chat');
       
@@ -1274,11 +1597,23 @@ class CommandHandlers {
         return;
       }
 
-      for (const group of groups) {
-        if (await PermissionManager.isTargetAdmin(client, group, uid)) {
-          adminGroups++;
-        }
-      }
+      // 权限检查：并发检查目标是否为管理员（使用 p-limit 控制并发避免 flood）
+      const checkLimitUnban = (await ensurePLimit())(4);
+      const adminResultsUnban = await Promise.allSettled(
+        groups.map((group) =>
+          checkLimitUnban(async () => {
+            try {
+              const target = await resolvePermissionTarget(client, group);
+              return await PermissionManager.isTargetAdmin(client, target, uid);
+            } catch {
+              return false;
+            }
+          })
+        )
+      );
+      const adminGroups = adminResultsUnban.filter(
+        (r) => r.status === 'fulfilled' && r.value
+      ).length;
 
       if (adminGroups > 0) {
         const hasConfirm = args.includes('true');
@@ -1313,10 +1648,16 @@ class CommandHandlers {
         }));
         
         const elapsed = (Date.now() - startTime) / 1000;
+
+        // 内部日志：记录失败原因
+        if (!unresolved && failed > 0) {
+          console.warn(`[unsb] 解封失败: failed=${failed}/${groups.length}`);
+        }
+
         const failureSummary = unresolved
           ? ` | ⚠️ 目标实体无法解析：${htmlEscape(unresolvedReason || 'UNKNOWN_ERROR')}`
           : failed > 0
-            ? ` | ⚠️ ${failed} 个频道/群组解封失败，请查看日志`
+            ? ` | ⚠️ ${failed} 个频道/群组解封失败`
             : '';
         const capabilityNote = hasBasicGroups
           ? ` | ℹ️ 基础群不支持跨群解封语义，仅会跳过`
@@ -1429,9 +1770,9 @@ class AbanPlugin extends Plugin {
       const status = await MessageManager.smartEdit(msg, "🔄 刷新中...", 0);
       
       try {
-        GroupManager.clearCache();
+        await GroupManager.clearCache();
         const groups = await GroupManager.getManagedGroups(client);
-        await MessageManager.smartEdit(status, `✅ 已刷新 ${groups.length}个群组`);
+        await MessageManager.smartEdit(status, `✅ 已刷新 ${groups.length} 个有管理权的群组`);
       } catch (error: any) {
         await MessageManager.smartEdit(status, `❌ 刷新失败`);
       }

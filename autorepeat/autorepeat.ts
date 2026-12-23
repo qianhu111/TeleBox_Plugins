@@ -1,24 +1,16 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
-import { getGlobalClient } from "@utils/globalClient";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
+import { getGlobalClient } from "@utils/runtimeManager";
+import { createDirectoryInAssets, resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api, TelegramClient, utils } from "teleproto";
-import { Low } from "lowdb";
-import { JSONFile } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
-function htmlEscape(text: string): string {
-  return String(text)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
 
 // ==================== 配置常量 ====================
 const CONFIG = {
@@ -74,7 +66,7 @@ type CacheData = {
 };
 
 class CacheManager {
-  private db: Low<CacheData> | null = null;
+  private db: Store<CacheData> | null = null;
   private static instance: CacheManager;
   private initPromise: Promise<void>;
 
@@ -90,12 +82,12 @@ class CacheManager {
   }
 
   private async initDb(): Promise<void> {
-    const dbPath = path.join(
-      createDirectoryInAssets("aban"),
-      CONFIG.CACHE_DB_NAME
-    );
-    const adapter = new JSONFile<CacheData>(dbPath);
-    this.db = new Low(adapter, { cache: {} });
+    // aban 与 autorepeat 无关；禁止把 aban 当 legacy（会把 aban_cache 合并进 autorepeat）
+    const dbPath = resolvePluginAssetFile({
+      plugin: "autorepeat",
+      fileName: CONFIG.CACHE_DB_NAME,
+    });
+    this.db = await openStore<CacheData>(dbPath, { cache: {} });
     await this.db.read();
     if (!this.db.data) {
       this.db.data = { cache: {} };
@@ -743,25 +735,30 @@ class AutoRepeatPlugin extends Plugin {
   };
 
   listenMessageHandler = async (msg: Api.Message) => {
-    if (!msg) return;
+    try {
+      if (!msg) return;
 
-    const msgDate = Number((msg as any).date);
-    if (!Number.isFinite(msgDate) || msgDate <= 0) return;
+      const msgDate = Number((msg as any).date);
+      if (!Number.isFinite(msgDate) || msgDate <= 0) return;
 
-    // 忽略之前的旧消息（只处理实时消息）
-    if (Date.now() / 1000 - msgDate > 60) return;
+      // 忽略之前的旧消息（只处理实时消息）
+      if (Date.now() / 1000 - msgDate > 60) return;
 
-    // 忽略自己发送的消息
-    if (msg.out) return;
+      // 忽略自己发送的消息
+      if (msg.out) return;
 
-    // 忽略其他机器人发送的消息
-    const sender = await msg.getSender();
-    if (!sender) return;
-    if (sender instanceof Api.User && sender.bot) {
-      return;
+      // 仅使用 update 已携带的实体，避免无效/已退出频道触发额外 RPC 和错误日志。
+      // 缺少实体时无法可靠判断机器人身份，宁可跳过本条消息。
+      const sender = msg.sender;
+      if (!sender) return;
+      if (sender instanceof Api.User && sender.bot) {
+        return;
+      }
+
+      await AutoRepeatManager.checkAndRepeat(msg);
+    } catch (e: any) {
+      console.error(`[autorepeat] listenMessageHandler error:`, e?.message || e);
     }
-
-    await AutoRepeatManager.checkAndRepeat(msg);
   };
 }
 

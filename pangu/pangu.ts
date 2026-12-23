@@ -1,16 +1,17 @@
 "use strict";
 
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import _ from "lodash";
 
+import { htmlEscape } from "@utils/htmlEscape";
+
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
-
 
 // ==========================================
 // 🛠️ 内置 Pangu 核心逻辑 (无需外部依赖)
@@ -140,14 +141,7 @@ class PanguSpacer {
 }
 // ==========================================
 
-
 // HTML 转义函数
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 帮助文档
 const help_text = `⚙️ <b>pangu - 为消息添加「盘古之白」</b>
 
@@ -202,7 +196,6 @@ class PanguPlugin extends Plugin {
   constructor() {
     super();
     this.prefixes = getPrefixes();
-    this.initDB();
   }
 
   // 初始化数据库
@@ -223,7 +216,7 @@ class PanguPlugin extends Plugin {
       }
     };
 
-    this.db = await JSONFilePreset<PanguConfig>(dbPath, defaultConfig);
+    this.db = await openStore<PanguConfig>(dbPath, defaultConfig);
     this.updateStats();
   }
 
@@ -680,6 +673,41 @@ class PanguPlugin extends Plugin {
   };
 
   listenMessageHandlerIgnoreEdited = false;
+
+// Panel Settings Adapter
+    panelAdapter: PanelSettingsAdapter = {
+      id: "pangu",
+      title: "pangu",
+      description: "消息格式化配置",
+      category: "插件配置",
+      icon: "🔄",
+      getSchema: (): PanelSettingField[] => [
+        {
+              "key": "globalMode",
+              "label": "全局模式",
+              "type": "boolean"
+        },
+        {
+              "key": "whitelist",
+              "label": "白名单 (群组ID)",
+              "type": "json"
+        },
+        {
+              "key": "blacklist",
+              "label": "黑名单 (群组ID)",
+              "type": "json"
+        }
+  ],
+      getValues: async (): Promise<Record<string, unknown>> => {
+        const db = await openStore<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
+        return db.data as unknown as Record<string, unknown>;
+      },
+      setValues: async (patch: Record<string, unknown>): Promise<void> => {
+        const db = await openStore<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
+        Object.assign(db.data, patch);
+        await db.write();
+      },
+    };
 }
 
 export default new PanguPlugin();

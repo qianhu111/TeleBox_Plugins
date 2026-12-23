@@ -1,20 +1,16 @@
 // plugins/sendat.ts
-import { Plugin } from "@utils/pluginBase";
-import { Api } from "telegram";
-import { getGlobalClient } from "@utils/globalClient";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { Api } from "teleproto";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { cronManager } from "@utils/cronManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 import * as fs from "fs";
 
-// HTML转义函数（必需）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+import { htmlEscape } from "@utils/htmlEscape";
 
+// HTML转义函数（必需）
 // 任务接口
 interface SendTaskData {
   task_id: number;
@@ -230,7 +226,7 @@ class SendTaskManager {
   }
 
   private async initDB(): Promise<void> {
-    this.db = await JSONFilePreset<{ tasks: SendTaskData[] }>(this.dbPath, { tasks: [] });
+    this.db = await openStore<{ tasks: SendTaskData[] }>(this.dbPath, { tasks: [] });
     this.tasks = this.db.data.tasks.map((data: SendTaskData) => new SendTask(data));
     this.registerAllTasks();
   }
@@ -309,8 +305,8 @@ class SendTaskManager {
   // 从cron管理器中移除任务
   private removeTaskFromCron(taskId: number): void {
     const taskName = `sendat_${taskId}`;
-    if (cronManager.hasTask(taskName)) {
-      cronManager.removeTask(taskName);
+    if (cronManager.has(taskName)) {
+      cronManager.del(taskName);
     }
   }
 
@@ -319,17 +315,17 @@ class SendTaskManager {
     if (task.pause) return;
 
     const taskName = `sendat_${task.task_id}`;
+    // Guard: delete any zombie cron from a previous generation before re-registering
+    if (cronManager.has(taskName)) {
+      cronManager.del(taskName);
+    }
     
     if (task.interval) {
       if (task.cron) {
         // 定时任务（每天固定时间）
         const cronExpression = `${task.second} ${task.minute} ${task.hour} * * *`;
-        cronManager.addTask(taskName, {
-          cron: cronExpression,
-          description: `定时发送任务 #${task.task_id}`,
-          handler: async () => {
+        cronManager.set(taskName, cronExpression, async () => {
             await this.executeTask(task);
-          }
         });
       } else {
         // 间隔任务
@@ -353,12 +349,8 @@ class SendTaskManager {
             cronExpression = `*/${seconds} * * * * *`;
           }
           
-          cronManager.addTask(taskName, {
-            cron: cronExpression,
-            description: `间隔发送任务 #${task.task_id}`,
-            handler: async () => {
-              await this.executeTask(task);
-            }
+          cronManager.set(taskName, cronExpression, async () => {
+            await this.executeTask(task);
           });
         }
       }
@@ -374,14 +366,10 @@ class SendTaskManager {
       
       const cronExpression = `${targetTime.getSeconds()} ${targetTime.getMinutes()} ${targetTime.getHours()} ${targetTime.getDate()} ${targetTime.getMonth() + 1} *`;
       
-      cronManager.addTask(taskName, {
-        cron: cronExpression,
-        description: `单次发送任务 #${task.task_id}`,
-        handler: async () => {
-          await this.executeTask(task);
-          // 单次任务执行后删除
-          await this.removeTask(task.task_id);
-        }
+      cronManager.set(taskName, cronExpression, async () => {
+        await this.executeTask(task);
+        // 单次任务执行后删除
+        await this.removeTask(task.task_id);
       });
     }
   }
@@ -424,13 +412,7 @@ class SendTaskManager {
 // 插件主类
 class SendAtPlugin extends Plugin {
   private taskManager: SendTaskManager;
-  private readonly helpText: string;
-
-  constructor() {
-    super();
-    this.taskManager = new SendTaskManager();
-    
-    this.helpText = `⏰ <b>定时发送消息插件</b>
+  private readonly helpText: string = `⏰ <b>定时发送消息插件</b>
 
 <b>使用方法：</b>
 <code>.sendat 时间 | 消息内容</code> - 添加定时任务
@@ -448,15 +430,40 @@ class SendAtPlugin extends Plugin {
 
 <b>支持的时间单位：</b>
 seconds, minutes, hours, date, times`;
-  }
 
   description = this.helpText;
+
+  constructor() {
+    super();
+    this.taskManager = new SendTaskManager();
+  }
 
   cmdHandlers = {
     sendat: async (msg: Api.Message) => {
       await this.handleSendAtCommand(msg);
     }
   };
+
+  cleanup(): void {
+    // Remove all cron tasks registered by this plugin to prevent zombies on reload
+    for (const task of this.taskManager.getAllTasks()) {
+      const taskName = `sendat_${task.task_id}`;
+      if (cronManager.has(taskName)) {
+        cronManager.del(taskName);
+      }
+    }
+  }
+
+  private async isSudoUser(userId?: number): Promise<boolean> {
+    if (!userId) return false;
+    const { SudoDB } = await import("@utils/sudoDB");
+    const sudoDB = new SudoDB();
+    try {
+      return sudoDB.has(userId);
+    } finally {
+      sudoDB.close();
+    }
+  }
 
   private async handleSendAtCommand(msg: Api.Message): Promise<void> {
     const client = await getGlobalClient();
@@ -515,11 +522,9 @@ seconds, minutes, hours, date, times`;
 
     if (showAll) {
       // 检查管理员权限
-      const sudoDB = (await import("@utils/sudoDB")).default;
-      const sudoDBInstance = new sudoDB();
       const userId = msg.senderId?.toJSNumber();
       
-      if (!userId || !sudoDBInstance.has(userId)) {
+      if (!(await this.isSudoUser(userId))) {
         await msg.edit({ text: "❌ 只有管理员可以查看所有任务", parseMode: "html" });
         return;
       }
@@ -560,11 +565,9 @@ seconds, minutes, hours, date, times`;
 
     // 权限检查：只能删除自己的任务或者是管理员
     const chatId = msg.chatId?.toJSNumber() || 0;
-    const sudoDB = (await import("@utils/sudoDB")).default;
-    const sudoDBInstance = new sudoDB();
     const userId = msg.senderId?.toJSNumber();
 
-    if (task.cid !== chatId && (!userId || !sudoDBInstance.has(userId))) {
+    if (task.cid !== chatId && !(await this.isSudoUser(userId))) {
       await msg.edit({ text: "❌ 只能删除自己的任务", parseMode: "html" });
       return;
     }
@@ -644,6 +647,50 @@ seconds, minutes, hours, date, times`;
       throw new Error(`添加任务失败: ${error.message}`);
     }
   }
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "sendat",
+    title: "sendat",
+    description: "定时消息发送配置",
+    category: "插件配置",
+    icon: "📅",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "timezone",
+            "label": "时区",
+            "type": "select",
+            "options": [
+                  { "value": "Asia/Shanghai", "label": "中国标准时间 (UTC+8)" },
+                  { "value": "Asia/Tokyo", "label": "日本标准时间 (UTC+9)" },
+                  { "value": "Asia/Singapore", "label": "新加坡时间 (UTC+8)" },
+                  { "value": "America/New_York", "label": "东部时间 (UTC-5)" },
+                  { "value": "America/Los_Angeles", "label": "太平洋时间 (UTC-8)" },
+                  { "value": "Europe/London", "label": "伦敦时间 (UTC+0)" },
+                  { "value": "Europe/Berlin", "label": "柏林时间 (UTC+1)" },
+                  { "value": "Australia/Sydney", "label": "悉尼时间 (UTC+10)" },
+                  { "value": "Pacific/Auckland", "label": "奥克兰时间 (UTC+12)" },
+                  { "value": "UTC", "label": "协调世界时 (UTC+0)" }
+            ],
+            "default": "Asia/Shanghai"
+      },
+      {
+            "key": "defaultChat",
+            "label": "默认发送 Chat ID",
+            "type": "string",
+            "description": "默认发送目标 Chat ID，如 @username 或 -100xxxxxx"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sendat"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sendat"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
+    },
+  };
 }
 
 export default new SendAtPlugin();

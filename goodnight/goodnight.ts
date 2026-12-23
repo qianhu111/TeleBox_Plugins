@@ -1,14 +1,14 @@
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { resolvePluginAssetFile, createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 import dayjs from "dayjs";
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 
 // 定义数据库结构
 interface GroupData {
@@ -44,7 +44,6 @@ class GreetingPlugin extends Plugin {
 
     constructor() {
         super();
-        this.initDB();
     }
 
   cleanup(): void {
@@ -58,12 +57,16 @@ class GreetingPlugin extends Plugin {
 
     // 初始化数据库
     private async initDB() {
-        // 数据存储在 assets/greeting/data.json
-        const dbDir = createDirectoryInAssets("greeting");
-        const dbPath = path.join(dbDir, "data.json");
+        // 规范路径 assets/goodnight/data.json（历史 greeting/ 自动迁移）
+        const dbPath = resolvePluginAssetFile({
+          plugin: "goodnight",
+          fileName: "data.json",
+          legacyDirs: ["greeting"],
+          legacyFiles: [{ dir: "greeting", fileName: "data.json" }],
+        });
         
         // 设置默认值
-        this.db = await JSONFilePreset<DBData>(dbPath, { groups: {} });
+        this.db = await openStore<DBData>(dbPath, { groups: {} });
     }
 
     // 指令处理器
@@ -289,6 +292,41 @@ class GreetingPlugin extends Plugin {
             console.error("回复消息失败", e);
         }
     }
+
+// Panel Settings Adapter
+    panelAdapter: PanelSettingsAdapter = {
+      id: "goodnight",
+      title: "goodnight",
+      description: "晚安/早安打卡配置",
+      category: "插件配置",
+      icon: "🌙",
+      getSchema: (): PanelSettingField[] => [
+        {
+              "key": "enabled",
+              "label": "启用",
+              "type": "boolean",
+              "description": "开启晚安/早安打卡功能"
+        },
+        {
+              "key": "timezone",
+              "label": "时区偏移 (小时)",
+              "type": "number",
+              "min": -12,
+              "max": 14,
+              "default": 8,
+              "description": "UTC 时区偏移，北京时间=8"
+        }
+  ],
+      getValues: async (): Promise<Record<string, unknown>> => {
+        const db = await openStore<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
+        return db.data as unknown as Record<string, unknown>;
+      },
+      setValues: async (patch: Record<string, unknown>): Promise<void> => {
+        const db = await openStore<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
+        Object.assign(db.data, patch);
+        await db.write();
+      },
+    };
 }
 
 export default new GreetingPlugin();

@@ -1,21 +1,17 @@
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
 // file name: clean.ts
 import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { banUser, getBannedUsers, unbanUser } from "@utils/banUtils";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML 转义函数（必需）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 // 延迟函数
 const sleep = (ms: number): Promise<void> => 
   new Promise(resolve => setTimeout(resolve, ms));
@@ -180,7 +176,7 @@ class CleanPlugin extends Plugin {
       const dialogsMain = await client.getDialogs({});
       let dialogsArchived: any[] = [];
       try {
-        dialogsArchived = await client.getDialogs({ folderId: 1 });
+        dialogsArchived = await client.getDialogs({ folder: 1 });
       } catch (error: any) {
         console.error(`[Clean] 获取归档对话失败:`, error?.message || error);
       }
@@ -207,12 +203,17 @@ class CleanPlugin extends Plugin {
         for (const [userId, dialog] of dialogByUserId.entries()) {
           try {
             /**
-             * 修复核心：
-             * 1. 使用 dialog.inputEntity 确保 ID 类型在 API 层级完全匹配。
-             * 2. 不传任何参数（默认不开启 revoke），直接从本地对话列表中移除该会话。
-             * 3. 针对已注销账号，开启 revoke 反而会导致删除失败。
+             * 本 fork 的 teleproto 没有 client.deleteDialog，TL 层也没有
+             * messages.deleteDialog / just_remove；改用 messages.deleteHistory
+             * 清空本地历史，会话随之从列表移除。
+             * 不传 revoke：已注销账号无对端可撤销，开启反而可能失败。
              */
-            await client.deleteDialog(dialog.inputEntity);
+            await client.invoke(
+              new Api.messages.DeleteHistory({
+                peer: dialog.inputEntity,
+                maxId: 2147483647,
+              })
+            );
 
             await sleep(150);
           } catch (error: any) {
@@ -256,6 +257,8 @@ class CleanPlugin extends Plugin {
   }
 
   // 群组已注销账号清理
+  // 根因修复：必须传完整 User（含 accessHash），不能只传裸 userId；
+  // banUser 失败返回 false 时不能算「已清理」。
   private async cleanDeletedMember(client: any, msg: Api.Message, cleanMembers: boolean = false): Promise<void> {
     const chat = await msg.getChat();
     if (!chat || !(chat instanceof Api.Chat || chat instanceof Api.Channel)) {
@@ -267,57 +270,90 @@ class CleanPlugin extends Plugin {
       ? "🔍 正在扫描并清理群组已注销账号..." 
       : "🔍 正在扫描群组已注销账号...");
 
-    const chatId = chat.id;
-    if (cleanMembers && !await this.checkBanPermission(client, chatId)) {
+    // 用完整 chat 实体，避免 EditBanned 拿不到 channel access_hash
+    const chatEntity = await client.getInputEntity(chat);
+    if (cleanMembers && !await this.checkBanPermission(client, chat)) {
       await this.sendError(msg, "没有封禁用户权限，无法执行清理");
       return;
     }
 
-    let deletedCount = 0;
-    const deletedUsers: Array<{id: string, username?: string}> = [];
+    let foundCount = 0;
+    let removedCount = 0;
+    let failedCount = 0;
+    const deletedUsers: Array<{id: string, username?: string, ok?: boolean, err?: string}> = [];
 
-    const participants = client.iterParticipants(chatId);
+    // 优先用完整 chat 实体迭代，保证 participant 上带 accessHash
+    const participants = client.iterParticipants(chat);
     for await (const participant of participants) {
       if (participant instanceof Api.User && participant.deleted) {
-        deletedCount++;
-        deletedUsers.push({ 
-          id: participant.id.toString(), 
-          username: participant.username || "未知" 
-        });
-        
+        foundCount++;
+        const entry: {id: string, username?: string, ok?: boolean, err?: string} = {
+          id: participant.id.toString(),
+          username: participant.username || "已注销账号",
+        };
+
         if (cleanMembers) {
           try {
-            await banUser(client, chatId, participant.id);
-            await sleep(100);
+            // 传完整 User，不要 participant.id（已注销账号 getInputEntity(id) 会失败）
+            const ok = await banUser(client, chatEntity, participant);
+            if (ok) {
+              removedCount++;
+              entry.ok = true;
+              // 踢出：封禁后再解封，避免永久 ban 列表堆积（与 kickUser 一致）
+              try {
+                await unbanUser(client, chatEntity, participant);
+              } catch {
+                /* 解封失败不影响已移出 */
+              }
+            } else {
+              failedCount++;
+              entry.ok = false;
+              entry.err = "封禁接口返回失败";
+            }
+            await sleep(150);
           } catch (error: any) {
             if (error.message?.includes("FLOOD_WAIT")) {
               await this.handleFloodWait(msg, error);
               return;
             }
+            failedCount++;
+            entry.ok = false;
+            entry.err = error?.errorMessage || error?.message || String(error);
           }
         }
+        deletedUsers.push(entry);
       }
     }
 
     let result = "";
-    if (deletedCount === 0) {
+    if (foundCount === 0) {
       result = "✅ <b>扫描完成</b>\n\n此群组中没有发现已注销账号。";
+    } else if (cleanMembers) {
+      result =
+        `✅ <b>清理完成</b>\n\n` +
+        `发现 <code>${foundCount}</code> 个已注销账号\n` +
+        `成功移出 <code>${removedCount}</code> 个` +
+        (failedCount ? ` · 失败 <code>${failedCount}</code> 个` : "") +
+        `:\n\n`;
+      deletedUsers.slice(0, 15).forEach(user => {
+        const mark = user.ok === false ? "❌" : "✅";
+        result += `• ${mark} <a href="tg://user?id=${user.id}">${user.id}</a>${user.err ? ` · ${user.err}` : ""}\n`;
+      });
+      if (foundCount > 15) {
+        result += `\n... 还有 ${foundCount - 15} 个未显示\n`;
+      }
+      if (failedCount) {
+        result += `\n💡 失败常见原因：无 ban 权限、目标是管理员、或实体缺少 access_hash`;
+      }
     } else {
-      result = cleanMembers 
-        ? `✅ <b>清理完成</b>\n\n已清理 <code>${deletedCount}</code> 个已注销账号:\n\n`
-        : `✅ <b>扫描完成</b>\n\n此群组的已注销账号数: <code>${deletedCount}</code>:\n\n`;
-      
+      result = `✅ <b>扫描完成</b>\n\n此群组的已注销账号数: <code>${foundCount}</code>:\n\n`;
       deletedUsers.slice(0, 15).forEach(user => {
         result += `• <a href="tg://user?id=${user.id}">${user.id}</a>\n`;
       });
-      
-      if (deletedCount > 15) {
-        result += `\n... 还有 ${deletedCount - 15} 个未显示\n`;
+      if (foundCount > 15) {
+        result += `\n... 还有 ${foundCount - 15} 个未显示\n`;
       }
-      
-      if (!cleanMembers) {
-        result += `\n💡 使用 <code>${mainPrefix}clean deleted member rm</code> 清理这些已注销账号`;
-      }
+      result += `\n💡 使用 <code>${mainPrefix}clean deleted member rm</code> 清理这些已注销账号`;
     }
 
     await this.editMessage(msg, result);
@@ -414,7 +450,10 @@ class CleanPlugin extends Plugin {
     await this.editMessage(msg, "🔓 正在获取被封禁实体列表...");
 
     const me = await safeGetMe(client);
-      if (!me) return false;
+    if (!me) {
+      await this.sendError(msg, "无法获取当前账号信息");
+      return;
+    }
     const myId = Number(me.id);
     const chatEntity = msg.peerId;
     
@@ -599,7 +638,7 @@ ${skipped > 0 ? `• 跳过原因: ${includeAll ? '系统限制' : '机器人/�
   private async checkBanPermission(client: any, chatId: any): Promise<boolean> {
     try {
       const me = await safeGetMe(client);
-      if (!me) return;
+      if (!me) return false;
       
       let participant;
       if (chatId instanceof Api.Channel) {

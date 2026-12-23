@@ -10,10 +10,12 @@ import { getPrefixes } from "@utils/pluginManager";
 import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import {
-  createDirectoryInAssets,
+  resolvePluginAssetFile,
 } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 /* ===================== prefix ===================== */
 
@@ -22,12 +24,6 @@ const mainPrefix = prefixes[0];
 
 const pluginName = "mode";
 const commandName = `${mainPrefix}${pluginName}`;
-
-const htmlEscape = (text: string): string =>
-  String(text).replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;",
-    '"': "&quot;", "'": "&#x27;",
-  }[m] || m));
 
 /* ===================== Help Menu ===================== */
 
@@ -115,7 +111,6 @@ class MessageModePlugin extends Plugin {
 
   constructor() {
     super();
-    this.initDB();
   }
 
   cleanup(): void {
@@ -130,10 +125,14 @@ class MessageModePlugin extends Plugin {
   /* ===================== 初始化数据库 ===================== */
 
   private async initDB() {
-    const dir = createDirectoryInAssets("messageMode");
-    const dbPath = path.join(dir, "config.json");
+    const dbPath = resolvePluginAssetFile({
+      plugin: "mode",
+      fileName: "config.json",
+      legacyDirs: ["messageMode"],
+      legacyFiles: [{ dir: "messageMode", fileName: "config.json" }],
+    });
 
-    this.db = await JSONFilePreset(dbPath, {
+    this.db = await openStore(dbPath, {
       chats: {},        // per-chat 模式
       whitelist: [],    // 白名单 chat_id[]
       blacklist: [],    // 黑名单 chat_id[]

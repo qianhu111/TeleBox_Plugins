@@ -1,18 +1,23 @@
 import { Api } from "teleproto";
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
-import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { resolvePluginAssetFile } from "@utils/pathHelpers";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import { safeGetMessages } from "@utils/safeGetMessages";
 
-import { safeGetMe } from "../src/utils/authGuards";
+import { safeGetMe } from "@utils/authGuards";
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 
 // 数据库文件路径
-const filePath = path.join(createDirectoryInAssets("bd"), "bd_config.json");
+const filePath = resolvePluginAssetFile({
+  plugin: "bulk_delete",
+  fileName: "bulk_delete_config.json",
+  legacyDirs: ["bd"],
+  legacyFiles: [{ dir: "bd", fileName: "bd_config.json" }],
+});
 
 // 数据库类型定义
 interface BdDB {
@@ -21,7 +26,7 @@ interface BdDB {
 
 // 获取数据库实例
 async function getDB() {
-  const db = await JSONFilePreset<BdDB>(filePath, { userDeleteMode: {} });
+  const db = await openStore<BdDB>(filePath, { userDeleteMode: {} });
   return db;
 }
 
@@ -252,22 +257,21 @@ class BulkDeletePlugin extends Plugin {
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     bd,
   };
-}
-
-
   cleanup(): void {
     for (const timer of pendingTimers) {
       clearTimeout(timer);
     }
     pendingTimers.clear();
   }
+}
+
 export default new BulkDeletePlugin();
 
 // Timer tracking for safe cleanup
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
 function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
-  const t = scheduleTimer(() => {
+  const t = setTimeout(() => {
     pendingTimers.delete(t);
     fn();
   }, ms);

@@ -1,19 +1,14 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
-
 // HTML转义函数（必需）
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
-
 class PremiumPlugin extends Plugin {
 
   name = "premium";
@@ -117,7 +112,6 @@ class PremiumPlugin extends Plugin {
           if ((participant as any).user) {
             user = (participant as any).user as Api.User;
           }
-          continue;
         } else if (participant instanceof Api.ChatParticipant) {
           user = null;
         } else if (participant instanceof Api.User) {

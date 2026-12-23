@@ -1,7 +1,8 @@
-import { Plugin } from "@utils/pluginBase";
-import { getGlobalClient } from "@utils/globalClient";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { createDirectoryInTemp } from "@utils/pathHelpers";
+import { createDirectoryInTemp, createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
 import { exec } from "child_process";
@@ -146,7 +147,7 @@ const help = `🧩 <b>Sub-Store 管理</b>
 
 class SubStorePlugin extends Plugin {
 
-  description = `Sub-Store 管理\n\n${help}`;
+  description = "Sub-Store 管理\n\n" + help;
 
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     sub: async (msg) => {
@@ -457,25 +458,7 @@ echo "后端: http://\$IP:3001/\$SECRET"`;
             await msg.edit({ text: manualText, parseMode: "html" });
             break;
 
-          case "info":
-            const secretFile = "/root/sub-store/.secret";
-            if (!fs.existsSync(secretFile)) {
-              await msg.edit({ text: "❌ 未部署" });
-              return;
-            }
-            const key = fs.readFileSync(secretFile, "utf8").trim();
-            const ip = await sh("curl -s ifconfig.me");
-            await msg.edit({
-              text: `面板: http://${ip.trim()}:3001\n后端: http://${ip.trim()}:3001/${key}`,
-            });
-            break;
 
-          case "status":
-            const status = await sh(
-              "docker ps --format '{{.Names}} {{.Status}}' | grep sub-store || echo '未运行'"
-            );
-            await msg.edit({ text: `📊 ${status}` });
-            break;
 
           case "logs":
             await msg.edit({ text: "📋 生成今日日志文件..." });
@@ -568,6 +551,39 @@ echo "后端: http://\$IP:3001/\$SECRET"`;
       } catch (error: any) {
         await msg.edit({ text: `❌ ${error.message || error}`.slice(0, 3500) });
       }
+    },
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "sub",
+    title: "sub",
+    description: "SubStore 订阅管理配置",
+    category: "插件配置",
+    icon: "📦",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "url",
+            "label": "面板地址",
+            "type": "string",
+            "description": "SubStore 面板地址，如 http://192.168.1.100:3001"
+      },
+      {
+            "key": "token",
+            "label": "Token",
+            "type": "password",
+            "secret": true,
+            "description": "SubStore API 访问令牌"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
+      return db.data as Record<string, unknown>;
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
+      Object.assign(db.data, patch);
+      await db.write();
     },
   };
 }

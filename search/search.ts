@@ -1,7 +1,7 @@
-import { Plugin } from "@utils/pluginBase";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto/tl";
 import { CustomFile } from "teleproto/client/uploads";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import fs from "fs/promises";
 import path from "path";
@@ -266,7 +266,7 @@ class SearchService {
   }
 
   private async handleDelete(msg: Api.Message, args: string) {
-    if (!args) throw new Error("用法: ${mainPrefix}so del &lt;频道链接|序号&gt; [...] 或 ${mainPrefix}so del all。");
+    if (!args) throw new Error(`用法: ${mainPrefix}so del &lt;频道链接|序号&gt; [...] 或 ${mainPrefix}so del all。`);
     if (args.toLowerCase().trim() === "all") {
         const count = this.config.channelList.length;
         this.config.channelList = [];
@@ -321,7 +321,7 @@ class SearchService {
   }
 
   private async handleDefault(msg: Api.Message, args: string) {
-    if (!args) throw new Error("用法: ${mainPrefix}so default &lt;频道链接&gt; 或 ${mainPrefix}so default d。");
+    if (!args) throw new Error(`用法: ${mainPrefix}so default &lt;频道链接&gt; 或 ${mainPrefix}so default d。`);
     if (args === "d") {
         this.config.defaultChannel = null;
         await this.saveConfig();
@@ -330,7 +330,7 @@ class SearchService {
     }
     const normalizedHandle = args.trim();
     if (!this.config.channelList.some((c) => c.handle === normalizedHandle)) {
-        throw new Error("请先使用 `${mainPrefix}so add` 添加此频道。");
+        throw new Error(`请先使用 \`${mainPrefix}so add\` 添加此频道。`);
     }
     this.config.defaultChannel = normalizedHandle;
     await this.saveConfig();
@@ -427,7 +427,7 @@ class SearchService {
     type: "kkp" | "search"
   ) {
     if (this.config.channelList.length === 0)
-      throw new Error("请至少使用 `${mainPrefix}so add` 添加一个搜索频道。");
+      throw new Error(`请至少使用 \`${mainPrefix}so add\` 添加一个搜索频道。`);
 
     const initialMessage = type === "kkp" ? "🎲 正在随机寻找视频..." : "🔍 正在搜索视频...";
     await msg.edit({ text: initialMessage });
@@ -724,6 +724,54 @@ class ChannelSearchPlugin extends Plugin {
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     so,
     search: so,
+  };
+
+  // Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+    id: "search",
+    title: "search",
+    description: "频道搜索配置：默认频道、广告过滤",
+    category: "插件配置",
+    icon: "🔍",
+    getSchema: (): PanelSettingField[] => [
+      {
+            "key": "defaultChannel",
+            "label": "默认频道",
+            "type": "string",
+            "placeholder": "@channel 或 -100xxxxxx",
+            "description": "搜索的默认目标频道"
+      },
+      {
+            "key": "adFilters",
+            "label": "广告过滤词列表",
+            "type": "json",
+            "description": "JSON 数组，如 [\"广告\", \"推广\"]"
+      }
+],
+    getValues: async (): Promise<Record<string, unknown>> => {
+      const fs = await import("fs/promises");
+      const path = await import("path");
+      const CONFIG_FILE_PATH = path.join(process.cwd(), "temp", "channel_search_config.json");
+      try {
+        const data = await fs.readFile(CONFIG_FILE_PATH, "utf-8");
+        return JSON.parse(data) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    },
+    setValues: async (patch: Record<string, unknown>): Promise<void> => {
+      const fs = await import("fs/promises");
+      const path = await import("path");
+      const CONFIG_FILE_PATH = path.join(process.cwd(), "temp", "channel_search_config.json");
+      let config: Record<string, unknown> = {};
+      try {
+        const data = await fs.readFile(CONFIG_FILE_PATH, "utf-8");
+        config = JSON.parse(data);
+      } catch {}
+      Object.assign(config, patch);
+      await fs.mkdir(path.dirname(CONFIG_FILE_PATH), { recursive: true });
+      await fs.writeFile(CONFIG_FILE_PATH, JSON.stringify(config, null, 2));
+    },
   };
 }
 

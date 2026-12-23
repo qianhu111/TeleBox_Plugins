@@ -1,13 +1,14 @@
 import axios from "axios";
 import path from "path";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
-import { Plugin } from "@utils/pluginBase";
+import { openStore, type Store } from "@utils/lowdbStore";
+import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -17,7 +18,7 @@ const CODEX_MAX_WAIT_MS = 10 * 60 * 1000;
 const pluginName = "codex_image";
 const dataDir = createDirectoryInAssets(pluginName);
 const configPath = path.join(dataDir, "config.json");
-let dbPromise: Promise<Low<CodexImageConfig>> | null = null;
+let dbPromise: Promise<Store<CodexImageConfig>> | null = null;
 
 interface CodexImageConfig {
   accessToken: string;
@@ -35,22 +36,12 @@ type StatusUpdater = (text: string) => Promise<void>;
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-const htmlEscape = (input: string): string =>
-  input.replace(
-    /[&<>"']/g,
-    (ch) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#x27;",
-      })[ch] || ch,
-  );
+const expandableBlock = (input: string): string =>
+  `<blockquote expandable>${htmlEscape(input)}</blockquote>`;
 
-async function getDb(): Promise<Low<CodexImageConfig>> {
+async function getDb(): Promise<Store<CodexImageConfig>> {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<CodexImageConfig>(configPath, {
+    dbPromise = openStore<CodexImageConfig>(configPath, {
       accessToken: "",
     });
   }
@@ -452,10 +443,10 @@ async function handleCximg(msg: Api.Message): Promise<void> {
     imageBuffer,
   );
   const caption = [
-    `<b>提示词:</b> ${htmlEscape(prompt)}`,
+    `<b>提示词:</b>\n${expandableBlock(prompt)}`,
     `<b>耗时:</b> ${htmlEscape(elapsed)}`,
     result.revisedPrompt
-      ? `<b>修订提示词:</b> ${htmlEscape(result.revisedPrompt)}`
+      ? `<b>修订提示词:</b>\n${expandableBlock(result.revisedPrompt)}`
       : "",
   ]
     .filter(Boolean)
@@ -484,7 +475,6 @@ async function handleCximg(msg: Api.Message): Promise<void> {
 
 class CodexImagePlugin extends Plugin {
 
-
   description: string =
     `通过codex调用gpt-image-2\n\n` +
     `• <code>${mainPrefix}cximg 提示词</code> 纯文本生成图片\n` +
@@ -494,6 +484,57 @@ class CodexImagePlugin extends Plugin {
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     cximg: handleCximg,
   };
+
+// Panel Settings Adapter
+  panelAdapter: PanelSettingsAdapter = {
+      id: "codex_image",
+      title: "codex_image",
+      description: "OpenAI Codex (gpt-image-2) 图片生成配置",
+      category: "插件配置",
+      icon: "🎨",
+      getSchema: (): PanelSettingField[] => [
+        {
+          key: "accessToken",
+          label: "Codex Access Token",
+          type: "password",
+          default: "",
+          description: "从 ~/.codex/auth.json 获取 access_token，或在 ChatGPT 网页端开发者工具中查找",
+        },
+        {
+          key: "model",
+          label: "模型",
+          type: "select",
+          options: [
+            { value: "gpt-5.4", label: "gpt-5.4 (默认)" },
+            { value: "gpt-image-1", label: "gpt-image-1" },
+          ],
+          default: "gpt-5.4",
+          description: "使用的图片生成模型",
+        },
+        {
+          key: "maxWaitMs",
+          label: "最大等待时间 (分钟)",
+          type: "number",
+          min: 1,
+          max: 30,
+          default: 10,
+          description: "等待生成完成的最长时间",
+        },
+      ],
+      getValues: async () => {
+        const token = await getStoredToken();
+        return {
+          accessToken: token,
+          model: CODEX_MODEL,
+          maxWaitMs: Math.round(CODEX_MAX_WAIT_MS / 60000),
+        };
+      },
+      setValues: async (patch: Record<string, unknown>) => {
+        if (typeof patch.accessToken === "string") {
+          await setStoredToken(patch.accessToken);
+        }
+      },
+    };
 }
 
 export default new CodexImagePlugin();

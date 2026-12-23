@@ -1,21 +1,14 @@
-import { Plugin } from "../src/utils/pluginBase";
-import { getGlobalClient, tryGetCurrentGenerationContext } from "../src/utils/globalClient";
-import { getPrefixes } from "../src/utils/pluginManager";
+import { Plugin } from "@utils/pluginBase";
+import { getGlobalClient, tryGetCurrentGenerationContext } from "@utils/runtimeManager";
+import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
 
 // HTML转义函数
-function htmlEscape(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 
 function timeoutAfter(ms: number, message: string, label: string): Promise<never> {
   const lifecycle = tryGetCurrentGenerationContext();
@@ -76,7 +69,7 @@ class CopyStickerSetPlugin extends Plugin {
         await msg.edit({
            text: "📋 <b>复制贴纸包使用说明</b><br/><br/>" +
                  "<b>命令格式</b><br/>" +
-                 "<code>${mainPrefix}copy_sticker_set ＜贴纸包＞ [自定义名称] [limit=数字]</code><br/>" +
+                 `<code>${mainPrefix}copy_sticker_set ＜贴纸包＞ [自定义名称] [limit=数字]</code><br/>` +
                  "<code>.css ＜贴纸包＞ [自定义名称] [limit=数字]</code><br/><br/>" +
                  "<b>参数说明</b><br/>" +
                  "• <code>＜贴纸包＞</code> - 贴纸包链接或短名称（必填）<br/>" +
@@ -84,13 +77,13 @@ class CopyStickerSetPlugin extends Plugin {
                  "• <code>[limit=数字]</code> - 限制复制数量（最大 120，默认 100）<br/><br/>" +
                  "<b>使用示例</b><br/>" +
                  "1. 使用完整链接：<br/>" +
-                 "   <code>${mainPrefix}copy_sticker_set https://t.me/addstickers/example</code><br/><br/>" +
+                 `   <code>${mainPrefix}copy_sticker_set https://t.me/addstickers/example</code><br/><br/>` +
                  "2. 使用短名称：<br/>" +
-                 "   <code>${mainPrefix}copy_sticker_set example_stickers</code><br/><br/>" +
+                 `   <code>${mainPrefix}copy_sticker_set example_stickers</code><br/><br/>` +
                  "3. 自定义新贴纸包名称：<br/>" +
-                 "   <code>${mainPrefix}copy_sticker_set example_stickers 我的专属贴纸包</code><br/><br/>" +
+                 `   <code>${mainPrefix}copy_sticker_set example_stickers 我的专属贴纸包</code><br/><br/>` +
                  "4. 指定数量上限：<br/>" +
-                 "   <code>${mainPrefix}css example_stickers 我的专属贴纸包 limit=80</code><br/><br/>" +
+                 `   <code>${mainPrefix}css example_stickers 我的专属贴纸包 limit=80</code><br/><br/>` +
                  "<b>注意事项</b><br/>" +
                  "• 复制的贴纸包将保存到你的账户中<br/>" +
                  "• 如不指定名称，将使用原贴纸包名称<br/>" +
@@ -153,7 +146,6 @@ class CopyStickerSetPlugin extends Plugin {
         text: "🔍 正在获取贴纸包信息..."
       });
 
-
       let stickerSet: Api.messages.StickerSet;
       try {
         const result = await client.invoke(
@@ -201,11 +193,9 @@ class CopyStickerSetPlugin extends Plugin {
         text: `📦 找到贴纸包：${htmlEscape(originalSet.title)}\n🎯 包含 ${stickers.length} 个贴纸\n\n⏳ 开始复制贴纸包...`
       });
 
-
       const timestamp = Date.now();
       const newShortName = `copied_${stickerSetName}_${timestamp}`;
       const finalTitle = newSetTitle || `${originalSet.title} (复制)`;
-
 
       // 限制贴纸数量以避免超时
       const safeDefault = 100;
@@ -275,7 +265,6 @@ class CopyStickerSetPlugin extends Plugin {
       await msg.edit({
         text: `📦 贴纸包：${htmlEscape(originalSet.title)}\n🎯 已处理 ${stickerInputs.length} 个贴纸\n\n🚀 正在创建新贴纸包...`
       });
-
 
       // 创建新贴纸包（添加超时处理）
       try {

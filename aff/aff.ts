@@ -1,10 +1,12 @@
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
+
+import { htmlEscape } from "@utils/htmlEscape";
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -60,7 +62,7 @@ class AffPlugin extends Plugin {
       "data.json"
     );
     
-    this.db = await JSONFilePreset<DBData>(dbPath, { affs: [] });
+    this.db = await openStore<DBData>(dbPath, { affs: [] });
     
     // 迁移旧数据
     if (this.db.data.aff) {
@@ -100,12 +102,6 @@ class AffPlugin extends Plugin {
   }
 
   // HTML转义函数（必需）
-  private htmlEscape(text: string): string {
-    return text.replace(/[&<>"']/g, m => ({ 
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-      '"': '&quot;', "'": '&#x27;' 
-    }[m] || m));
-  }
 
   // 主命令处理
   private async handleAffCommand(msg: Api.Message): Promise<void> {
@@ -151,10 +147,10 @@ class AffPlugin extends Plugin {
       await msg.edit({
         text: "❌ <b>无效的参数</b>\n\n" + 
               "💡 使用方法：\n" +
-              "• <code>${mainPrefix}aff</code> - 发送/列表\n" +
-              "• <code>${mainPrefix}aff &lt;序号&gt;</code> - 发送指定条目\n" +
-              "• <code>${mainPrefix}aff save</code> - 保存回复\n" +
-              "• <code>${mainPrefix}aff remove &lt;序号&gt;</code> - 删除条目",
+              `• <code>${mainPrefix}aff</code> - 发送/列表\n` +
+              `• <code>${mainPrefix}aff &lt;序号&gt;</code> - 发送指定条目\n` +
+              `• <code>${mainPrefix}aff save</code> - 保存回复\n` +
+              `• <code>${mainPrefix}aff remove &lt;序号&gt;</code> - 删除条目`,
         parseMode: "html"
       });
 
@@ -169,7 +165,7 @@ class AffPlugin extends Plugin {
     
     if (affs.length === 0) {
       await msg.edit({
-        text: "❌ <b>暂无Aff信息</b>\n\n💡 请回复一条消息使用 <code>${mainPrefix}aff save</code> 保存",
+        text: `❌ <b>暂无Aff信息</b>\n\n💡 请回复一条消息使用 <code>${mainPrefix}aff save</code> 保存`,
         parseMode: "html"
       });
       return;
@@ -226,12 +222,12 @@ class AffPlugin extends Plugin {
       // 截取前30个字符作为预览
       let preview = aff.text.replace(/\n/g, " ").substring(0, 30);
       if (aff.text.length > 30) preview += "...";
-      preview = this.htmlEscape(preview);
+      preview = htmlEscape(preview);
       
       listText += `<b>${idx + 1}.</b> ${preview}\n`;
     });
 
-    listText += "\n💡 使用 <code>${mainPrefix}aff &lt;序号&gt;</code> 发送指定条目";
+    listText += `\n💡 使用 <code>${mainPrefix}aff &lt;序号&gt;</code> 发送指定条目`;
 
     await msg.edit({
       text: listText,
@@ -278,7 +274,7 @@ class AffPlugin extends Plugin {
   private async handleRemove(msg: Api.Message, param?: string): Promise<void> {
     if (!param) {
       await msg.edit({
-        text: "❌ <b>请指定要删除的序号</b>\n💡 例如：<code>${mainPrefix}aff remove 1</code>",
+        text: `❌ <b>请指定要删除的序号</b>\n💡 例如：<code>${mainPrefix}aff remove 1</code>`,
         parseMode: "html"
       });
       return;
@@ -312,7 +308,7 @@ class AffPlugin extends Plugin {
   private async handleError(msg: Api.Message, error: any): Promise<void> {
     console.error(`[${this.PLUGIN_NAME}] Error:`, error);
     
-    const errorMsg = this.htmlEscape(error?.message || String(error) || "未知错误");
+    const errorMsg = htmlEscape(error?.message || String(error) || "未知错误");
     
     await msg.edit({
       text: `❌ <b>操作失败：</b>${errorMsg}`,

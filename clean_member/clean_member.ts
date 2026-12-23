@@ -1,20 +1,16 @@
 import { Plugin } from "@utils/pluginBase";
 import { Api, TelegramClient } from "teleproto";
-import { getGlobalClient } from "@utils/globalClient";
+import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as fs from "fs";
 import * as path from "path";
 import { promisify } from "util";
 
-const sleep = promisify(setTimeout);
-const CACHE_DIR = createDirectoryInAssets("clean_member_cache");
+import { htmlEscape } from "@utils/htmlEscape";
 
-const htmlEscape = (text: string): string => 
-  text.replace(/[&<>"']/g, m => ({ 
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', 
-    '"': '&quot;', "'": '&#x27;' 
-  }[m] || m));
+const sleep = promisify(setTimeout);
+const CACHE_DIR = createDirectoryInAssets("clean_member", ["clean_member_cache"]);
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
@@ -42,8 +38,20 @@ interface CacheData {
   users: UserInfo[];
 }
 
+const MAX_CACHE_ENTRIES = 50;
 const cache = new Map<string, { data: CacheData; timestamp: number }>();
 const CACHE_TTL = 24 * 60 * 60 * 1000;
+
+function trimCache(): void {
+  if (cache.size <= MAX_CACHE_ENTRIES) return;
+  const excess = cache.size - MAX_CACHE_ENTRIES;
+  let count = 0;
+  for (const key of Array.from(cache.keys())) {
+    if (count >= excess) break;
+    cache.delete(key);
+    count++;
+  }
+}
 
 function getCacheKey(chatId: number, mode: string, day: number): string {
   return `${chatId}_${mode}_${day}`;
@@ -62,6 +70,7 @@ function getFromCache(chatId: number, mode: string, day: number): CacheData | nu
 function setCache(chatId: number, mode: string, day: number, data: CacheData): void {
   const key = getCacheKey(chatId, mode, day);
   cache.set(key, { data, timestamp: Date.now() });
+  trimCache();
 }
 
 async function ensureDirectories(): Promise<void> {
@@ -192,9 +201,25 @@ async function checkAdminPermissions(msg: Api.Message): Promise<boolean> {
   }
 }
 
-async function removeChatMember(client: TelegramClient, channelEntity: any, userId: number): Promise<void> {
+async function resolveParticipantEntity(client: TelegramClient, user: Api.User | number): Promise<any> {
+  // 已注销账号只能用完整 User 上的 accessHash；裸 id 会 getInputEntity 失败
+  if (typeof user === "number") {
+    return await client.getInputEntity(user);
+  }
   try {
-    const userEntity = await client.getInputEntity(userId);
+    return await client.getInputEntity(user);
+  } catch {
+    return new Api.InputPeerUser({
+      userId: user.id,
+      accessHash: user.accessHash ?? (0 as any),
+    });
+  }
+}
+
+async function removeChatMember(client: TelegramClient, channelEntity: any, user: Api.User | number): Promise<void> {
+  const userId = typeof user === "number" ? user : Number(user.id);
+  try {
+    const userEntity = await resolveParticipantEntity(client, user);
     console.log(`正在移出用户: ${userId}`);
     await client.invoke(new Api.channels.EditBanned({
       channel: channelEntity,
@@ -240,7 +265,7 @@ async function removeChatMember(client: TelegramClient, channelEntity: any, user
       const seconds = parseInt(error.errorMessage.match(/\d+/)?.[0] || "60");
       console.log(`遇到频率限制，等待 ${seconds} 秒后重试`);
       await sleep(seconds * 1000);
-      await removeChatMember(client, channelEntity, userId);
+      await removeChatMember(client, channelEntity, user);
     } else if (error.errorMessage && error.errorMessage.includes("USER_NOT_PARTICIPANT")) {
       console.log(`用户 ${userId} 已不在群组中`);
       return;
@@ -381,7 +406,8 @@ async function streamProcessMembers(options: StreamProcessOptions): Promise<Stre
               continue;
             }
           } else if (mode === "4") {
-            if (user.deleted) {
+            // 已注销账号：deleted 标志（部分环境字段名可能不同）
+            if (user.deleted || (user as any).isDeleted) {
               shouldProcess = true;
             }
           } else if (mode === "5") {
@@ -418,7 +444,7 @@ async function streamProcessMembers(options: StreamProcessOptions): Promise<Stre
                 break;
               }
               try {
-                await removeChatMember(client, chatEntity, uid);
+                await removeChatMember(client, chatEntity, user);
                 result.totalRemoved++;
                 if (result.totalRemoved % 5 === 0 && statusCallback) {
                   const limitInfo = maxRemove ? ` / 上限: ${maxRemove}` : '';
@@ -560,6 +586,7 @@ const clean_member = async (msg: Api.Message) => {
   const mode = (args[0] || "").toLowerCase();
   if (!mode) {
     await msg.edit({
+      text: getHelpText(),
       parseMode: "html"
     });
     return;
@@ -638,6 +665,7 @@ const clean_member = async (msg: Api.Message) => {
     day = 0;
   } else {
     await msg.edit({
+      text: `❌ <b>未知模式</b>\n\n支持模式: 1-5\n\n${getHelpText()}`,
       parseMode: "html",
     });
     return;
@@ -896,6 +924,11 @@ const clean_member = async (msg: Api.Message) => {
 class CleanMemberPlugin extends Plugin {
 
   description: string = getHelpText();
+
+  cleanup(): void {
+    cache.clear();
+  }
+
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     clean_member
   };

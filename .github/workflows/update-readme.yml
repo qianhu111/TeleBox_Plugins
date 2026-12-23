@@ -3,11 +3,14 @@ name: Update README Plugin List
 on:
   push:
     branches: [ main ]
-    paths: [ 'plugins.json' ]
+    paths: [ 'plugins.json', 'README.md' ]
   pull_request:
     branches: [ main ]
-    paths: [ 'plugins.json' ]
+    paths: [ 'plugins.json', 'README.md' ]
   workflow_dispatch:
+  schedule:
+    # Run daily at 3 AM UTC to ensure README is in sync
+    - cron: '0 3 * * *'
 
 jobs:
   update-readme:
@@ -18,12 +21,12 @@ jobs:
     
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
         
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '18'
         
@@ -94,11 +97,12 @@ jobs:
         EOF
         
         node update-readme.js
+        rm -f update-readme.js
         
     - name: Check for changes
       id: verify-changed-files
       run: |
-        if [ -n "$(git status --porcelain)" ]; then
+        if [ -n "$(git diff --name-only -- README.md)" ]; then
           echo "changed=true" >> $GITHUB_OUTPUT
         else
           echo "changed=false" >> $GITHUB_OUTPUT
